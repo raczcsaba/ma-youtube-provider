@@ -1,0 +1,486 @@
+"""YouTube (videos) - custom Music Assistant music provider.
+
+Searches ALL of YouTube (not just the YouTube Music catalog), so video-only
+uploads show up in the normal MA search. Audio is streamed directly from
+YouTube via yt-dlp (no download). Stream URLs for the top search results are
+resolved in the background, so clicking a result starts almost instantly.
+
+Pasting a YouTube link (watch / youtu.be / shorts / music.youtube.com) into
+the MA search returns exactly that video.
+
+Unofficial: not part of, or endorsed by, Music Assistant, YouTube or Google.
+https://github.com/raczcsaba/ma-youtube-provider (Apache-2.0)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import logging
+import re
+import time
+from io import StringIO
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlparse
+
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    ContentType,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+    StreamType,
+)
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    SetupFailedError,
+    UnplayableMediaError,
+)
+from music_assistant_models.media_items import (
+    Artist,
+    AudioFormat,
+    ItemMapping,
+    MediaItemImage,
+    ProviderMapping,
+    SearchResults,
+    Track,
+    UniqueList,
+)
+from music_assistant_models.streamdetails import StreamDetails
+
+from music_assistant.helpers.util import install_package
+from music_assistant.models.music_provider import MusicProvider
+
+if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.provider import ProviderManifest
+
+    from music_assistant.mass import MusicAssistant
+    from music_assistant.models import ProviderInstanceType
+
+CONF_PO_TOKEN_SERVER_URL = "po_token_server_url"
+CONF_COOKIE = "cookie"
+DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"
+PACKAGES_TO_INSTALL = ("yt-dlp[default]", "bgutil-ytdlp-pot-provider")
+
+PREFETCH_COUNT = 3  # resolve stream urls for this many top search results
+PREFETCH_CONCURRENCY = 2
+PREFETCH_DELAY = 1.0
+STREAM_MIN_REMAINING = 600  # re-resolve if a cached url expires within 10 min
+DEFAULT_STREAM_URL_EXPIRATION = 3600
+
+SUPPORTED_FEATURES = {
+    ProviderFeature.SEARCH,
+    ProviderFeature.ARTIST_TOPTRACKS,
+}
+
+# MA replaces "/" with " " in the query before calling providers, so accept both
+_VIDEO_ID_RE = re.compile(
+    r"(?:youtube\.com[/\s]+(?:watch\?(?:\S*&)?v=|shorts[/\s]+|live[/\s]+|embed[/\s]+|v[/\s]+)"
+    r"|youtu\.be[/\s]+)([A-Za-z0-9_-]{11})"
+)
+_JUNK_RE = re.compile(
+    r"\s*[\(\[【]\s*(?:official\s*)?(?:hd\s*|hq\s*|4k\s*)?(?:music\s*)?"
+    r"(?:video|audio|lyrics?(?:\s*video)?|videoclip|video\s*clip|clip|hd|hq|4k|"
+    r"full\s*hd|visuali[sz]er|audio\s*only|official)[^\)\]】]*[\)\]】]",
+    re.IGNORECASE,
+)
+# leading tags like "|[FULL VERSION]|", "【MV】", "[4K]" before the real title
+_LEADING_TAG_RE = re.compile(r"^(?:\s*[|│]?\s*[\[【\(][^\]】\)]{0,30}[\]】\)]\s*[|│]?\s*)+")
+MAX_ARTIST_LEN = 40
+_CHANNEL_SUFFIX_RE =re.compile(r"(?:\s*-\s*Topic|VEVO|\s+Official)$", re.IGNORECASE)
+
+
+async def setup(
+    mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
+) -> ProviderInstanceType:
+    """Initialize provider(instance) with given configuration."""
+    return YouTubeVideoProvider(mass, manifest, config, SUPPORTED_FEATURES)
+
+
+async def get_config_entries(
+    mass: MusicAssistant,  # noqa: ARG001
+    instance_id: str | None = None,  # noqa: ARG001
+    action: str | None = None,  # noqa: ARG001
+    values: dict[str, ConfigValueType] | None = None,  # noqa: ARG001
+) -> tuple[ConfigEntry, ...]:
+    """Return Config entries to setup this provider."""
+    return (
+        ConfigEntry(
+            key=CONF_PO_TOKEN_SERVER_URL,
+            type=ConfigEntryType.STRING,
+            default_value=DEFAULT_PO_TOKEN_SERVER_URL,
+            label="PO Token Server URL",
+            required=False,
+            description="URL of the 'YT Music PO Token Generator' app. Default works on HAOS.",
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_COOKIE,
+            type=ConfigEntryType.SECURE_STRING,
+            label="YouTube cookie (optional)",
+            required=False,
+            description="Only needed for age-restricted videos or if YouTube starts "
+            "asking to 'confirm you are not a bot'. Same cookie format as the "
+            "YouTube Music provider.",
+            advanced=True,
+        ),
+    )
+
+
+def extract_video_id(text: str) -> str | None:
+    """Return the video id if text is a YouTube link."""
+    if match := _VIDEO_ID_RE.search(text):
+        return match.group(1)
+    return None
+
+
+def clean_channel(name: str) -> str:
+    """Strip ' - Topic' / 'VEVO' style suffixes from a channel name."""
+    return _CHANNEL_SUFFIX_RE.sub("", name or "").strip() or (name or "Unknown")
+
+
+def split_artist_title(raw_title: str, channel: str) -> tuple[str | None, str]:
+    """Split 'Artist - Title (Official Video)' into (artist, title).
+
+    Returns artist None when the title has no artist part (use the channel).
+    """
+    title = _JUNK_RE.sub("", raw_title).strip() or raw_title
+    title = _LEADING_TAG_RE.sub("", title).strip() or title
+    for sep in (" - ", " – ", " — ", " | "):
+        if sep in title:
+            artist, name = title.split(sep, 1)
+            artist, name = artist.strip(), name.strip()
+            if artist and name and sep != " | ":
+                if len(artist) > MAX_ARTIST_LEN or "|" in artist:
+                    # not a real artist name -> keep full title, use the channel
+                    return None, title
+                return artist, name
+            if sep == " | " and artist:
+                # 'Title | Channel stuff' -> keep the first part as title
+                return None, artist
+    return None, title
+
+
+def to_netscape(cookie: str) -> str:
+    """Convert a raw 'a=b; c=d' cookie header to netscape format for yt-dlp."""
+    lines = ["# Netscape HTTP Cookie File"]
+    for part in cookie.split(";"):
+        if "=" not in part:
+            continue
+        name, value = part.strip().split("=", 1)
+        lines.append(f".youtube.com\tTRUE\t/\tTRUE\t2000000000\t{name}\t{value}")
+    return "\n".join(lines) + "\n"
+
+
+class YouTubeVideoProvider(MusicProvider):
+    """Music provider that searches and streams any YouTube video."""
+
+    _yt_dlp: Any = None
+    _pot_url: str
+    _netscape_cookie: str | None
+
+    async def handle_async_init(self) -> None:
+        """Set up the provider."""
+        logging.getLogger("yt_dlp").setLevel(self.logger.level + 10)
+        for package in PACKAGES_TO_INSTALL:
+            await install_package(package)
+        try:
+            self._yt_dlp = await asyncio.to_thread(importlib.import_module, "yt_dlp")
+        except ImportError as err:
+            raise SetupFailedError("Package yt_dlp failed to install") from err
+        self._pot_url = str(
+            self.config.get_value(CONF_PO_TOKEN_SERVER_URL) or DEFAULT_PO_TOKEN_SERVER_URL
+        ).rstrip("/")
+        cookie = self.config.get_value(CONF_COOKIE)
+        self._netscape_cookie = to_netscape(str(cookie)) if cookie else None
+        # video_id -> metadata dict (title, channel, channel_id, duration)
+        self._meta: dict[str, dict[str, Any]] = {}
+        # video_id -> (format dict, expires_at)
+        self._streams: dict[str, tuple[dict[str, Any], float]] = {}
+        self._inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._artist_names: dict[str, str] = {}
+        self._prefetch_sem = asyncio.Semaphore(PREFETCH_CONCURRENCY)
+        self._search_gen = 0
+        try:
+            async with self.mass.http_session.get(f"{self._pot_url}/ping") as resp:
+                if resp.status != 200:
+                    self.logger.warning("PO token server returned %s", resp.status)
+        except Exception as err:
+            self.logger.warning(
+                "PO token server %s not reachable (%s); playback may fail", self._pot_url, err
+            )
+
+    # ------------------------------------------------------------------ search
+
+    async def search(
+        self, search_query: str, media_types: list[MediaType], limit: int = 5
+    ) -> SearchResults:
+        """Search YouTube videos (returned as tracks)."""
+        result = SearchResults()
+        if MediaType.TRACK not in media_types:
+            return result
+        query = search_query.strip()
+        if not query:
+            return result
+        if video_id := extract_video_id(query):
+            try:
+                result.tracks = [await self.get_track(video_id)]
+            except (MediaNotFoundError, UnplayableMediaError) as err:
+                self.logger.warning("Could not load %s: %s", video_id, err)
+            return result
+        count = min(max(limit, 10), 20)
+        entries = await asyncio.to_thread(self._flat_extract, f"ytsearch{count}:{query}")
+        tracks = self._tracks_from_entries(entries)
+        result.tracks = tracks
+        self._schedule_prefetch([t.item_id for t in tracks[:PREFETCH_COUNT]])
+        return result
+
+    # ------------------------------------------------------------- items
+
+    async def get_track(self, prov_track_id: str) -> Track:
+        """Get track details by video id."""
+        if prov_track_id not in self._meta:
+            await self._resolve(prov_track_id)
+        return self._track_from_meta(self._meta[prov_track_id])
+
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """Get (minimal) artist details: a channel or a parsed artist name."""
+        name = self._artist_names.get(prov_artist_id)
+        if not name and prov_artist_id.startswith("name:"):
+            name = prov_artist_id[5:]
+        if not name:
+            info = await asyncio.to_thread(
+                self._flat_extract,
+                f"https://www.youtube.com/channel/{prov_artist_id}/videos",
+                1,
+                True,
+            )
+            name = clean_channel(info.get("channel") or info.get("title") or prov_artist_id)
+            self._artist_names[prov_artist_id] = name
+        url = (
+            f"https://www.youtube.com/results?search_query={name}"
+            if prov_artist_id.startswith("name:")
+            else f"https://www.youtube.com/channel/{prov_artist_id}"
+        )
+        return Artist(
+            item_id=prov_artist_id,
+            provider=self.instance_id,
+            name=name,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=prov_artist_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    url=url,
+                )
+            },
+        )
+
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Channel uploads, or a search for the artist name."""
+        if prov_artist_id.startswith("name:"):
+            src = f"ytsearch20:{prov_artist_id[5:]}"
+        else:
+            src = f"https://www.youtube.com/channel/{prov_artist_id}/videos"
+        entries = await asyncio.to_thread(self._flat_extract, src, 25)
+        return self._tracks_from_entries(entries)
+
+    # ------------------------------------------------------------- streaming
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Return stream details (direct googlevideo url) for a video."""
+        cached = self._streams.get(item_id)
+        if cached and cached[1] - time.time() > STREAM_MIN_REMAINING:
+            fmt, expires_at = cached
+        else:
+            await self._resolve(item_id, force=True)
+            fmt, expires_at = self._streams[item_id]
+        stream_details = StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=AudioFormat(
+                content_type=ContentType.try_parse(fmt.get("audio_ext") or fmt.get("ext") or "m4a"),
+            ),
+            stream_type=StreamType.HTTP,
+            path=fmt["url"],
+            can_seek=True,
+            allow_seek=True,
+            expiration=int(expires_at - time.time()),
+        )
+        if (channels := fmt.get("audio_channels")) and str(channels).isdigit():
+            stream_details.audio_format.channels = int(channels)
+        if asr := fmt.get("asr"):
+            stream_details.audio_format.sample_rate = int(asr)
+        return stream_details
+
+    async def _resolve(self, video_id: str, force: bool = False) -> dict[str, Any]:
+        """Resolve metadata + best audio stream for a video (deduplicated)."""
+        if not force and video_id in self._meta and video_id in self._streams:
+            return self._streams[video_id][0]
+        if task := self._inflight.get(video_id):
+            return await task
+        task = asyncio.create_task(self._do_resolve(video_id))
+        self._inflight[video_id] = task
+        try:
+            return await task
+        finally:
+            self._inflight.pop(video_id, None)
+
+    async def _do_resolve(self, video_id: str) -> dict[str, Any]:
+        start = time.time()
+        info, fmt = await asyncio.to_thread(self._full_extract, video_id)
+        expires_at = time.time() + DEFAULT_STREAM_URL_EXPIRATION
+        if parsed := parse_qs(urlparse(fmt["url"]).query):
+            if expire_ts := parsed.get("expire", [None])[0]:
+                expires_at = float(expire_ts)
+        self._streams[video_id] = (fmt, expires_at)
+        self._meta[video_id] = {
+            "id": video_id,
+            "title": info.get("title") or video_id,
+            "channel": info.get("channel") or info.get("uploader") or "YouTube",
+            "channel_id": info.get("channel_id"),
+            "duration": info.get("duration"),
+        }
+        self.logger.debug(
+            "Resolved %s (%s) in %.1fs", video_id, fmt.get("format_id"), time.time() - start
+        )
+        return fmt
+
+    def _schedule_prefetch(self, video_ids: list[str]) -> None:
+        # MA searches while you type: only prefetch for the search that is
+        # still the latest after PREFETCH_DELAY seconds.
+        self._search_gen += 1
+        gen = self._search_gen
+
+        async def _prefetch(video_id: str) -> None:
+            await asyncio.sleep(PREFETCH_DELAY)
+            if gen != self._search_gen:
+                return
+            async with self._prefetch_sem:
+                cached = self._streams.get(video_id)
+                if cached and cached[1] - time.time() > STREAM_MIN_REMAINING:
+                    return
+                try:
+                    await self._resolve(video_id, force=True)
+                except Exception as err:
+                    self.logger.debug("Prefetch of %s failed: %s", video_id, err)
+
+        for video_id in video_ids:
+            self.mass.create_task(_prefetch(video_id))
+
+    # ------------------------------------------------------------- yt-dlp (threads)
+
+    def _base_opts(self) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "extractor_args": {
+                "youtubepot-bgutilhttp": {"base_url": [self._pot_url]},
+                "youtube": {"skip": ["translated_subs", "dash"]},
+            },
+        }
+        if self._netscape_cookie:
+            opts["cookiefile"] = StringIO(self._netscape_cookie)
+        return opts
+
+    def _flat_extract(self, src: str, max_items: int = 20, whole: bool = False) -> Any:
+        opts = self._base_opts()
+        opts.update({"extract_flat": "in_playlist", "skip_download": True, "playlistend": max_items})
+        opts.pop("noplaylist")
+        with self._yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(src, download=False) or {}
+        if whole:
+            return info
+        return info.get("entries") or []
+
+    def _full_extract(self, video_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        with self._yt_dlp.YoutubeDL(self._base_opts()) as ydl:
+            try:
+                info = ydl.extract_info(url, download=False)
+            except self._yt_dlp.utils.DownloadError as err:
+                msg = str(err)
+                if "unavailable" in msg.lower() or "private" in msg.lower():
+                    raise MediaNotFoundError(msg) from err
+                raise UnplayableMediaError(msg) from err
+            selector = ydl.build_format_selector("bestaudio[ext=m4a]/bestaudio")
+            fmt = next(selector({"formats": info.get("formats") or []}), None)
+        if not fmt:
+            raise UnplayableMediaError(f"No audio stream found for {video_id}")
+        return info, fmt
+
+    # ------------------------------------------------------------- parsing
+
+    def _tracks_from_entries(self, entries: list[dict[str, Any]]) -> list[Track]:
+        tracks: list[Track] = []
+        for entry in entries:
+            video_id = entry.get("id")
+            if not video_id or len(video_id) != 11:
+                continue  # channel / playlist result
+            if entry.get("live_status") in ("is_upcoming", "is_live"):
+                continue
+            meta = self._meta.get(video_id) or {
+                "id": video_id,
+                "title": entry.get("title") or video_id,
+                "channel": entry.get("channel") or entry.get("uploader") or "YouTube",
+                "channel_id": entry.get("channel_id"),
+                "duration": entry.get("duration"),
+            }
+            self._meta[video_id] = meta
+            tracks.append(self._track_from_meta(meta))
+        return tracks
+
+    def _track_from_meta(self, meta: dict[str, Any]) -> Track:
+        video_id = meta["id"]
+        channel = clean_channel(meta["channel"])
+        parsed_artist, title = split_artist_title(meta["title"], channel)
+        if parsed_artist and parsed_artist.lower() != channel.lower():
+            artist_id = "name:" + parsed_artist.replace("/", " ")
+            artist_name = parsed_artist
+        else:
+            artist_id = meta.get("channel_id") or "name:" + channel.replace("/", " ")
+            artist_name = channel
+        self._artist_names[artist_id] = artist_name
+        track = Track(
+            item_id=video_id,
+            provider=self.instance_id,
+            name=title,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=video_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    available=True,
+                    url=f"https://www.youtube.com/watch?v={video_id}",
+                    audio_format=AudioFormat(content_type=ContentType.M4A),
+                )
+            },
+            disc_number=1,
+            track_number=0,
+        )
+        track.artists = UniqueList(
+            [
+                ItemMapping(
+                    media_type=MediaType.ARTIST,
+                    item_id=artist_id,
+                    provider=self.instance_id,
+                    name=artist_name,
+                )
+            ]
+        )
+        if (duration := meta.get("duration")) is not None:
+            track.duration = int(duration)
+        track.metadata.images = UniqueList(
+            [
+                MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                    provider=self.instance_id,
+                    remotely_accessible=True,
+                )
+            ]
+        )
+        return track
