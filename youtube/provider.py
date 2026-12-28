@@ -34,7 +34,13 @@ from music_assistant.models.music_provider import MusicProvider
 
 from . import config
 from .extractor import YouTubeExtractor, to_netscape
-from .parsers import audio_format_from_stream, clean_channel, extract_video_id, split_artist_title
+from .parsers import (
+    audio_format_from_stream,
+    clean_channel,
+    extract_video_id,
+    select_thumbnail,
+    split_artist_title,
+)
 
 PO_TOKEN_PLUGIN = "bgutil-ytdlp-pot-provider"
 MAX_STREAMS = 128
@@ -87,7 +93,7 @@ class YouTubeVideoProvider(MusicProvider):
                 and os.getenv("MA_YOUTUBE_DIAGNOSTICS") != "0"
             ),
         )
-        # video_id -> metadata dict (title, channel, channel_id, duration)
+        # video_id -> metadata dict (title, channel, channel_id, duration, thumbnail)
         self._meta: dict[str, dict[str, Any]] = {}
         # video_id -> (format dict, expires_at)
         self._streams: dict[str, tuple[dict[str, Any], float]] = {}
@@ -246,6 +252,7 @@ class YouTubeVideoProvider(MusicProvider):
             "channel": info.get("channel") or info.get("uploader") or "YouTube",
             "channel_id": info.get("channel_id"),
             "duration": info.get("duration"),
+            "thumbnail": select_thumbnail(info, self._meta.get(video_id, {}).get("thumbnail")),
         }
         _remember(self._meta, video_id, meta, MAX_METADATA)
         return fmt, expires_at, meta
@@ -291,6 +298,7 @@ class YouTubeVideoProvider(MusicProvider):
                 "channel_id": entry.get("channel_id"),
                 "duration": entry.get("duration"),
             }
+            meta["thumbnail"] = select_thumbnail(entry, meta.get("thumbnail"))
             _remember(self._meta, video_id, meta, MAX_METADATA)
             tracks.append(self._track_from_meta(meta))
         return tracks
@@ -341,11 +349,14 @@ class YouTubeVideoProvider(MusicProvider):
         )
         if (duration := meta.get("duration")) is not None:
             track.duration = int(duration)
+        thumbnail = meta.get("thumbnail")
         track.metadata.images = UniqueList(
             [
                 MediaItemImage(
                     type=ImageType.THUMB,
-                    path=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                    path=(
+                        thumbnail.url if thumbnail else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                    ),
                     provider=self.instance_id,
                     remotely_accessible=True,
                 )

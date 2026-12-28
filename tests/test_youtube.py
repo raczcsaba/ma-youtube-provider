@@ -57,6 +57,36 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         await p.handle_async_init()
         return p
 
+    async def test_search_thumbnail_upgrades_without_extra_extraction(self):
+        player = await self.provider(prefetch_count=0)
+        base = f"https://i.ytimg.com/vi/{VIDEO}/"
+        small, large = base + "hqdefault.jpg", base + "maxresdefault.jpg?key=abc&v=1"
+        entry = {"id": VIDEO, "thumbnails": [{"url": small, "width": 480, "height": 360}]}
+        self.extract.return_value = {"entries": [entry]}
+        results = await player.search("song", [MediaType.TRACK])
+        self.assertEqual(results.tracks[0].metadata.images[0].path, small)
+        self.extract.assert_called_once()
+
+        self.extract.return_value = {
+            "formats": [OPUS],
+            "thumbnails": [{"url": large, "width": 1280, "height": 720}],
+        }
+        await player.get_stream_details(VIDEO, MediaType.TRACK)
+        track = await player.get_track(VIDEO)
+        self.assertEqual(track.metadata.images[0].path, large)
+        self.assertEqual(player._tracks_from_entries([entry])[0].metadata.images[0].path, large)
+        self.assertEqual(self.extract.call_count, 2)
+        player.mass.http_session.get.assert_not_called()
+
+    async def test_direct_link_thumbnail_fallback(self):
+        base = f"https://i.ytimg.com/vi/{VIDEO}/"
+        self.extract.return_value = {"formats": [OPUS], "thumbnails": [
+            {"url": base + "maxresdefault.jpg", "preference": 0}
+        ]}
+        result = await self.player.search("https://youtu.be/" + VIDEO, [MediaType.TRACK])
+        self.assertEqual(result.tracks[0].metadata.images[0].path, base + "hqdefault.jpg")
+        self.extract.assert_called_once()
+
     async def test_defaults_and_format_fallbacks(self):
         self.assertEqual(self.player._prefetch_count, 3)
         self.assertFalse(self.player._extractor.diagnostics)
@@ -306,3 +336,29 @@ class ParserTests(unittest.TestCase):
             parsers.split_artist_title("Artist - Song (Official Video)", "Channel"),
             ("Artist", "Song"),
         )
+
+    def test_select_largest_measured_thumbnail(self):
+        base = f"https://i.ytimg.com/vi/{VIDEO}/"
+        info = {
+            "thumbnail": base + "mqdefault.jpg",
+            "thumbnails": [
+                {"url": base + "hq720.jpg", "width": "1280", "height": 720},
+                {"url": base + "mqdefault.jpg", "width": 320, "height": 180},
+                {"url": base + "maxresdefault.jpg", "preference": 0},
+            ],
+        }
+        selected = parsers.select_thumbnail(info)
+        self.assertEqual(selected.url, base + "hq720.jpg")
+        self.assertEqual(parsers.select_thumbnail({}, selected), selected)
+
+    def test_thumbnail_invalid_entries_and_primary(self):
+        primary = f"https://i.ytimg.com/vi/{VIDEO}/sddefault.jpg"
+        info = {"thumbnail": primary, "thumbnails": [
+            None, {}, {"url": primary, "width": None, "height": 720},
+            {"url": "https://[bad", "width": 2000, "height": 2000},
+            {"url": "https://i.ytimg.com.example.org/x", "width": 2000, "height": 2000},
+            {"url": "file:///tmp/x", "width": 2000, "height": 2000},
+        ]}
+        self.assertEqual(parsers.select_thumbnail(info).url, primary)
+        del info["thumbnail"]
+        self.assertIsNone(parsers.select_thumbnail(info))
