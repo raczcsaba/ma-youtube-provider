@@ -9,6 +9,7 @@ Pasting a YouTube link (watch / youtu.be / shorts / music.youtube.com) into
 the MA search returns exactly that video.
 
 Unofficial: not part of, or endorsed by, Music Assistant, YouTube or Google.
+Modified in this fork to select bestaudio and report the resolved audio format.
 https://github.com/raczcsaba/ma-youtube-provider (Apache-2.0)
 """
 
@@ -174,6 +175,27 @@ def to_netscape(cookie: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def audio_format_from_stream(fmt: dict[str, Any]) -> AudioFormat:
+    """Map the selected yt-dlp audio format to MA, without guessing a codec."""
+    container = ContentType.try_parse(fmt.get("audio_ext") or fmt.get("ext") or "?")
+    codec_name = (fmt.get("acodec") or "?").lower()
+    codec = (
+        ContentType.AAC if codec_name.startswith("mp4a.40.") else ContentType.try_parse(codec_name)
+    )
+    # MA 2.11 has no WebM content type. Use the actual audio codec in that case.
+    audio = AudioFormat(
+        content_type=codec if container == ContentType.UNKNOWN else container,
+        codec_type=codec,
+    )
+    if str(fmt.get("audio_channels")).isdigit():
+        audio.channels = int(fmt["audio_channels"])
+    if fmt.get("asr"):
+        audio.sample_rate = int(fmt["asr"])
+    if fmt.get("abr"):
+        audio.bit_rate = round(fmt["abr"])
+    return audio
+
+
 class YouTubeVideoProvider(MusicProvider):
     """Music provider that searches and streams any YouTube video."""
 
@@ -297,23 +319,16 @@ class YouTubeVideoProvider(MusicProvider):
         else:
             await self._resolve(item_id, force=True)
             fmt, expires_at = self._streams[item_id]
-        stream_details = StreamDetails(
+        return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
-            audio_format=AudioFormat(
-                content_type=ContentType.try_parse(fmt.get("audio_ext") or fmt.get("ext") or "m4a"),
-            ),
+            audio_format=audio_format_from_stream(fmt),
             stream_type=StreamType.HTTP,
             path=fmt["url"],
             can_seek=True,
             allow_seek=True,
             expiration=int(expires_at - time.time()),
         )
-        if (channels := fmt.get("audio_channels")) and str(channels).isdigit():
-            stream_details.audio_format.channels = int(channels)
-        if asr := fmt.get("asr"):
-            stream_details.audio_format.sample_rate = int(asr)
-        return stream_details
 
     async def _resolve(self, video_id: str, force: bool = False) -> dict[str, Any]:
         """Resolve metadata + best audio stream for a video (deduplicated)."""
@@ -406,7 +421,7 @@ class YouTubeVideoProvider(MusicProvider):
                 if "unavailable" in msg.lower() or "private" in msg.lower():
                     raise MediaNotFoundError(msg) from err
                 raise UnplayableMediaError(msg) from err
-            selector = ydl.build_format_selector("bestaudio[ext=m4a]/bestaudio")
+            selector = ydl.build_format_selector("bestaudio")
             fmt = next(selector({"formats": info.get("formats") or []}), None)
         if not fmt:
             raise UnplayableMediaError(f"No audio stream found for {video_id}")
@@ -444,6 +459,12 @@ class YouTubeVideoProvider(MusicProvider):
             artist_id = meta.get("channel_id") or "name:" + channel.replace("/", " ")
             artist_name = channel
         self._artist_names[artist_id] = artist_name
+        cached = self._streams.get(video_id)
+        audio_format = (
+            audio_format_from_stream(cached[0])
+            if cached and cached[1] - time.time() > STREAM_MIN_REMAINING
+            else AudioFormat()
+        )
         track = Track(
             item_id=video_id,
             provider=self.instance_id,
@@ -455,7 +476,7 @@ class YouTubeVideoProvider(MusicProvider):
                     provider_instance=self.instance_id,
                     available=True,
                     url=f"https://www.youtube.com/watch?v={video_id}",
-                    audio_format=AudioFormat(content_type=ContentType.M4A),
+                    audio_format=audio_format,
                 )
             },
             disc_number=1,

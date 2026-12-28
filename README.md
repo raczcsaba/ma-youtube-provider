@@ -66,7 +66,7 @@ restart the MA add-on.
 |---|---|
 | Search | `yt-dlp` flat search (`ytsearchN:`). About 1 s, no per-video requests. |
 | Prefetch | Stream URLs for the top 3 results are resolved 1 s after the last search. Search-as-you-type only prefetches the newest query. |
-| Play | Uses the cached stream URL if it's still valid, otherwise resolves one (about 1.5–4.5 s). Best audio, preferring m4a/AAC (about 128 kbps, YouTube's normal maximum for videos). |
+| Play | Uses the cached stream URL if it's still valid, otherwise resolves one (about 1.5–4.5 s). This fork uses yt-dlp’s `bestaudio` selector and reports the selected codec, bitrate, sample rate and channel count when available. |
 | Titles | Splits `Artist - Title (Official Video)` into artist and title, removes common junk tags, and falls back to the channel name. |
 
 `yt-dlp[default]` and `bgutil-ytdlp-pot-provider` are installed into MA's environment when the provider starts. A
