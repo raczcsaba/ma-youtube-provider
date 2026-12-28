@@ -121,13 +121,25 @@ from a single-file release will leave the required modules missing.
 | `extractor.py` | yt-dlp requests, cookie handling and diagnostic timings |
 | `parsers.py` | Video IDs, channel names, titles and audio metadata |
 
-## Offline tests
+## Tests
 
-In a separate Python 3.14 virtual environment, install `music-assistant-models==1.1.264.post1`
-and `yt-dlp`, then run `python -m unittest discover -s tests -v` from the repository root.
-Tests simulate the server and network responses while using the real format selector.
-They also check translation coverage and serialize settings with MA models
-using English, Spanish and a simulated missing locale.
+[![Tests](https://github.com/rlibanez/music-assistant-youtube/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/rlibanez/music-assistant-youtube/actions/workflows/tests.yml)
+
+GitHub Actions runs the suite on Python 3.14 for pushes to branches and pull
+requests targeting `main`. To start a run manually, open **Actions → Tests → Run workflow**.
+
+To reproduce the checks locally, run these commands from the repository root
+with Python 3.14 in an active virtual environment.
+
+```sh
+python -m pip install -r requirements-test.txt
+python -m unittest discover -s tests -v
+```
+
+The pinned dependencies apply only to tests. The suite uses the real yt-dlp
+format selector and Music Assistant models with simulated server and network
+responses. It runs offline after installation and needs no YouTube credentials.
+It also checks English and Spanish settings and the fallback for other languages.
 
 ## How it works
 | Step | What happens |
