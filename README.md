@@ -7,6 +7,10 @@ adds configurable audio selection, URL caching, diagnostics and Spanish translat
 - **Native MA search:** results appear in MA's normal search, in their own "YouTube" section.
 - **Paste a link:** pasting a YouTube URL (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) into the MA search
   returns exactly that video.
+- **Video thumbnails** use the largest measured image reported by yt-dlp. If dimensions
+  are missing, the provider uses yt-dlp’s primary thumbnail or falls back to `hqdefault.jpg`.
+  Playback or preloading can improve the cached image for later views. Selecting an
+  image adds no network requests.
 - **Preloading** prepares the stream addresses of the first three results by default.
 - **Artist view:** the channel's uploads, or a search for the artist name parsed from the video title.
 - **Optional PO Token server:** off by default. Some videos may require authentication.

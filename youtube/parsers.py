@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
@@ -23,6 +24,57 @@ _JUNK_RE = re.compile(
 _LEADING_TAG_RE = re.compile(r"^(?:\s*[|│]?\s*[\[【\(][^\]】\)]{0,30}[\]】\)]\s*[|│]?\s*)+")
 MAX_ARTIST_LEN = 40
 _CHANNEL_SUFFIX_RE = re.compile(r"(?:\s*-\s*Topic|VEVO|\s+Official)$", re.IGNORECASE)
+
+
+class Thumbnail(NamedTuple):
+    """Keep only the selected image and its pixel count in the metadata cache."""
+
+    pixels: int
+    url: str
+
+
+def _thumbnail_url(value: Any) -> str | None:
+    """Accept HTTPS YouTube image URLs, preserving any signed query string."""
+    if not isinstance(value, str) or any(c.isspace() for c in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if (
+        parts.scheme == "https"
+        and re.fullmatch(r"[a-z0-9-]+\.ytimg\.com", parts.netloc.lower())
+        and parts.path
+    ):
+        return value
+    return None
+
+
+def select_thumbnail(info: dict[str, Any], previous: Thumbnail | None = None) -> Thumbnail | None:
+    """Prefer the largest measured image. yt-dlp also lists unverified, unsized URLs."""
+    best = previous
+    primary = _thumbnail_url(info.get("thumbnail"))
+    if primary and (best is None or not best.pixels):
+        best = Thumbnail(0, primary)
+    images = info.get("thumbnails")
+    if not isinstance(images, (list, tuple)):
+        return best
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        url = _thumbnail_url(image.get("url"))
+        if not url:
+            continue
+        try:
+            width, height = int(image["width"]), int(image["height"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        pixels = width * height
+        if best is None or pixels > best.pixels or (pixels == best.pixels and url == primary):
+            best = Thumbnail(pixels, url)
+    return best
 
 
 def extract_video_id(text: str) -> str | None:
