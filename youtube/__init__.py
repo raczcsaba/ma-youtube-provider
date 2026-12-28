@@ -9,7 +9,7 @@ Pasting a YouTube link (watch / youtu.be / shorts / music.youtube.com) into
 the MA search returns exactly that video.
 
 Unofficial: not part of, or endorsed by, Music Assistant, YouTube or Google.
-Modified in this fork for audio selection, caching, prefetch and diagnostics.
+Modified in this fork for audio selection, caching, prefetch, diagnostics and provider settings.
 https://github.com/raczcsaba/ma-youtube-provider (Apache-2.0)
 """
 
@@ -25,10 +25,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from io import StringIO
 from itertools import count
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -64,11 +65,21 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
+CONF_USE_PO_TOKEN = "use_po_token_server"
 CONF_PO_TOKEN_SERVER_URL = "po_token_server_url"
 CONF_COOKIE = "cookie"
 DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"
-PACKAGES_TO_INSTALL = ("yt-dlp[default]", "bgutil-ytdlp-pot-provider")
+PO_TOKEN_PLUGIN = "bgutil-ytdlp-pot-provider"
 
+CONF_FORMAT = "audio_preference"
+CONF_PREFETCH = "prefetch_count"
+CONF_DIAGNOSTICS = "youtube_diagnostics"
+CONF_TTL = "stream_cache_minutes"
+SELECTORS = {
+    "auto": "bestaudio",
+    "opus": "bestaudio[acodec=opus]/bestaudio",
+    "aac": "bestaudio[acodec^=mp4a.40.]/bestaudio[acodec=aac]/bestaudio",
+}
 MAX_STREAMS = 128
 MAX_METADATA = 1024
 _EVENT_IDS = count(1)
@@ -105,37 +116,9 @@ async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> ProviderInstanceType:
     """Initialize provider(instance) with given configuration."""
+    # Bind-mounted providers miss the translation build step for bundled providers.
+    await mass.translations.load_provider_strings(manifest.domain, str(Path(__file__).parent))
     return YouTubeVideoProvider(mass, manifest, config, SUPPORTED_FEATURES)
-
-
-async def get_config_entries(
-    mass: MusicAssistant,  # noqa: ARG001
-    instance_id: str | None = None,  # noqa: ARG001
-    action: str | None = None,  # noqa: ARG001
-    values: dict[str, ConfigValueType] | None = None,  # noqa: ARG001
-) -> tuple[ConfigEntry, ...]:
-    """Return Config entries to setup this provider."""
-    return (
-        ConfigEntry(
-            key=CONF_PO_TOKEN_SERVER_URL,
-            type=ConfigEntryType.STRING,
-            default_value=DEFAULT_PO_TOKEN_SERVER_URL,
-            label="PO Token Server URL",
-            required=False,
-            description="URL of the 'YT Music PO Token Generator' app. Default works on HAOS.",
-            advanced=True,
-        ),
-        ConfigEntry(
-            key=CONF_COOKIE,
-            type=ConfigEntryType.SECURE_STRING,
-            label="YouTube cookie (optional)",
-            required=False,
-            description="Only needed for age-restricted videos or if YouTube starts "
-            "asking to 'confirm you are not a bot'. Same cookie format as the "
-            "YouTube Music provider.",
-            advanced=True,
-        ),
-    )
 
 
 def _remember(cache: dict, key: str, value: Any, limit: int) -> None:
@@ -216,22 +199,66 @@ class YouTubeVideoProvider(MusicProvider):
     """Music provider that searches and streams any YouTube video."""
 
     _yt_dlp: Any = None
-    _pot_url: str
+    _pot_url: str | None
     _netscape_cookie: str | None
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """MA 2.11 reads these options before initializing the instance."""
+        # MA resolves labels, help and option titles by key for each client's locale.
+        return (
+            ConfigEntry(
+                key=CONF_FORMAT, type=ConfigEntryType.STRING, default_value="auto",
+                options=[ConfigValueOption(value) for value in SELECTORS],
+                requires_reload=True,
+            ),
+            ConfigEntry(
+                key=CONF_PREFETCH, type=ConfigEntryType.INTEGER, default_value=PREFETCH_COUNT,
+                range=(0, 5), requires_reload=True,
+            ),
+            ConfigEntry(
+                key=CONF_TTL, type=ConfigEntryType.INTEGER, default_value=0,
+                range=(0, 360), advanced=True, requires_reload=True,
+            ),
+            ConfigEntry(
+                key=CONF_DIAGNOSTICS, type=ConfigEntryType.BOOLEAN, default_value=False,
+                advanced=True, requires_reload=True,
+            ),
+            ConfigEntry(
+                key=CONF_USE_PO_TOKEN, type=ConfigEntryType.BOOLEAN, default_value=False,
+                advanced=True, requires_reload=True,
+            ),
+            ConfigEntry(
+                key=CONF_PO_TOKEN_SERVER_URL, type=ConfigEntryType.STRING,
+                depends_on=CONF_USE_PO_TOKEN, depends_on_value=True,
+                default_value=DEFAULT_PO_TOKEN_SERVER_URL,
+                required=False, advanced=True, requires_reload=True,
+            ),
+            ConfigEntry(
+                key=CONF_COOKIE, type=ConfigEntryType.SECURE_STRING,
+                required=False, advanced=True, requires_reload=True,
+            ),
+        )
 
     async def handle_async_init(self) -> None:
         """Set up the provider."""
         logging.getLogger("yt_dlp").setLevel(self.logger.level + 10)
-        for package in PACKAGES_TO_INSTALL:
-            await install_package(package)
+        await install_package("yt-dlp[default]")
+        self._pot_url = None
+        if self.config.get_value(CONF_USE_PO_TOKEN, False):
+            await install_package(PO_TOKEN_PLUGIN)
+            url = str(self.config.get_value(CONF_PO_TOKEN_SERVER_URL) or "").strip()
+            self._pot_url = (url or DEFAULT_PO_TOKEN_SERVER_URL).rstrip("/")
         try:
             self._yt_dlp = await asyncio.to_thread(importlib.import_module, "yt_dlp")
         except ImportError as err:
             raise SetupFailedError("Package yt_dlp failed to install") from err
-        self._pot_url = str(
-            self.config.get_value(CONF_PO_TOKEN_SERVER_URL) or DEFAULT_PO_TOKEN_SERVER_URL
-        ).rstrip("/")
-        self._diagnostics = os.getenv("MA_YOUTUBE_DIAGNOSTICS") == "1"
+        self._selector = SELECTORS.get(self.config.get_value(CONF_FORMAT), "bestaudio")
+        self._prefetch_count = int(self.config.get_value(CONF_PREFETCH, PREFETCH_COUNT))
+        self._max_age = int(self.config.get_value(CONF_TTL, 0)) * 60
+        self._diagnostics = (
+            bool(self.config.get_value(CONF_DIAGNOSTICS, False))
+            and os.getenv("MA_YOUTUBE_DIAGNOSTICS") != "0"
+        )
         cookie = self.config.get_value(CONF_COOKIE)
         self._netscape_cookie = to_netscape(str(cookie)) if cookie else None
         # video_id -> metadata dict (title, channel, channel_id, duration)
@@ -242,13 +269,15 @@ class YouTubeVideoProvider(MusicProvider):
         self._artist_names: dict[str, str] = {}
         self._prefetch_sem = asyncio.Semaphore(PREFETCH_CONCURRENCY)
         self._search_gen = 0
+        if self._pot_url is None:
+            return
         try:
-            async with self.mass.http_session.get(f"{self._pot_url}/ping") as resp:
+            async with self.mass.http_session.get(f"{self._pot_url}/ping", timeout=5) as resp:
                 if resp.status != 200:
                     self.logger.warning("PO token server returned %s", resp.status)
         except Exception as err:
             self.logger.warning(
-                "PO token server %s not reachable (%s); playback may fail", self._pot_url, err
+                "PO token server not reachable (%s); playback may fail", type(err).__name__
             )
 
     # ------------------------------------------------------------------ search
@@ -275,8 +304,8 @@ class YouTubeVideoProvider(MusicProvider):
         entries = await asyncio.to_thread(self._flat_extract, f"ytsearch{size}:{query}", size)
         tracks = self._tracks_from_entries(entries[:size])
         result.tracks = tracks
-        if PREFETCH_COUNT and generation == self._search_gen:
-            self._schedule_prefetch([t.item_id for t in tracks[:PREFETCH_COUNT]], generation)
+        if self._prefetch_count and generation == self._search_gen:
+            self._schedule_prefetch([t.item_id for t in tracks[:self._prefetch_count]], generation)
         return result
 
     # ------------------------------------------------------------- items
@@ -399,11 +428,13 @@ class YouTubeVideoProvider(MusicProvider):
             info, fmt = await asyncio.to_thread(self._full_extract, video_id, origin)
             event["format"] = fmt.get("format_id")
         now = time.time()
-        # Apply the safety margin once, when caching the signed URL.
+        # Apply the safety margin to YouTube's deadline, never to the user's shorter TTL.
         expiry = parse_qs(urlparse(fmt["url"]).query).get("expire", [""])[0]
         expires_at = now + DEFAULT_STREAM_URL_EXPIRATION
         if expiry.isdecimal():
             expires_at = int(expiry) - STREAM_MIN_REMAINING
+        if self._max_age:
+            expires_at = min(expires_at, now + self._max_age)
         _remember(self._streams, video_id, (fmt, expires_at), MAX_STREAMS)
         meta = {
             "id": video_id,
@@ -445,10 +476,14 @@ class YouTubeVideoProvider(MusicProvider):
             "no_warnings": True,
             "noplaylist": True,
             "extractor_args": {
-                "youtubepot-bgutilhttp": {"base_url": [self._pot_url]},
                 "youtube": {"skip": ["translated_subs", "dash"]},
             },
         }
+        if self._pot_url is not None:
+            opts["extractor_args"]["youtubepot-bgutilhttp"] = {"base_url": [self._pot_url]}
+        else:
+            # An already installed plugin can otherwise probe its default localhost URL.
+            opts["extractor_args"]["youtube"]["fetch_pot"] = ["never"]
         if self._netscape_cookie:
             opts["cookiefile"] = StringIO(self._netscape_cookie)
         return opts
@@ -482,7 +517,7 @@ class YouTubeVideoProvider(MusicProvider):
                 raise UnplayableMediaError(f"Could not resolve audio for {video_id}") from None
             if not info or info.get("live_status") in ("is_upcoming", "is_live"):
                 raise UnplayableMediaError(f"Video {video_id} is not available on demand")
-            selector = ydl.build_format_selector("bestaudio")
+            selector = ydl.build_format_selector(self._selector)
             fmt = next(selector({"formats": info.get("formats") or []}), None)
         if not fmt or not fmt.get("url"):
             raise UnplayableMediaError(f"No audio stream found for {video_id}")

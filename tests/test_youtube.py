@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import yt_dlp
+from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ContentType, MediaType
 
 with patch.dict("sys.modules", {
@@ -48,14 +49,35 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         p.mass = Mock()
         p.mass.http_session.get.return_value = unittest.mock.MagicMock()
         p.mass.http_session.get.return_value.__aenter__.return_value.status = 200
-        p.config = Mock()
-        p.config.get_value.side_effect = options.get
+        entries = await p.get_config_entries()
+        p.config = ProviderConfig.parse(entries, dict(
+            type="music", domain=p.domain, instance_id=p.instance_id, values=options
+        ))
         await p.handle_async_init()
         return p
 
-    async def test_url_expiration_and_diagnostics(self):
+    async def test_defaults_and_format_fallbacks(self):
+        self.assertEqual(self.player._prefetch_count, 3)
+        self.assertFalse(self.player._diagnostics)
+        for preference, formats, codec in [
+            ("auto", [AAC, OPUS], ContentType.OPUS),
+            ("aac", [AAC, OPUS], ContentType.AAC),
+            ("opus", [OPUS, AAC], ContentType.OPUS),
+            ("opus", [AAC], ContentType.AAC),
+            ("aac", [OPUS], ContentType.OPUS),
+        ]:
+            p = await self.provider(audio_preference=preference)
+            self.extract.return_value = {"formats": formats}
+            result = await p.search("https://youtu.be/" + VIDEO, [MediaType.TRACK])
+            mapping = next(iter(result.tracks[0].provider_mappings))
+            stream = await p.get_stream_details(VIDEO, MediaType.TRACK)
+            self.assertEqual(mapping.audio_format.codec_type, codec)
+            self.assertEqual(stream.audio_format.codec_type, codec)
+            self.assertEqual(stream.audio_format.sample_rate, 48000 if codec == ContentType.OPUS else 44100)
+
+    async def test_url_expiration_safety_margin(self):
         with patch.dict("os.environ", {"MA_YOUTUBE_DIAGNOSTICS": "1"}):
-            p = await self.provider()
+            p = await self.provider(youtube_diagnostics=True)
         with self.assertLogs(p.logger, "INFO") as logs:
             for _ in range(2):
                 stream = await p.get_stream_details(VIDEO, MediaType.TRACK)
@@ -72,9 +94,24 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cache=stale", text)
         self.assertNotIn("example.org", text)
 
+    async def test_ttl_and_diagnostics(self):
+        with patch.dict("os.environ", {"MA_YOUTUBE_DIAGNOSTICS": "1"}):
+            p = await self.provider(stream_cache_minutes=1, youtube_diagnostics=True)
+        with self.assertLogs(p.logger, "INFO") as logs:
+            for _ in range(2):
+                stream = await p.get_stream_details(VIDEO, MediaType.TRACK)
+            self.assertLessEqual(stream.expiration, 60)
+            self.assertEqual(self.extract.call_count, 1)
+            p._streams[VIDEO] = OPUS, time.time() - 1
+            await p.get_stream_details(VIDEO, MediaType.TRACK)
+            self.assertEqual(self.extract.call_count, 2)
+        text = str(logs.output)
+        self.assertIn("cache=hit", text)
+        self.assertIn("cache=stale", text)
+        self.assertNotIn("example.org", text)
+
     async def test_limit_no_prefetch_and_errors(self):
-        p = self.player
-        self.enterContext(patch.object(yt, "PREFETCH_COUNT", 0))
+        p = await self.provider(prefetch_count=0)
         self.extract.return_value = {"entries": [{"id": VIDEO}, {"id": "abcdefghijk"}]}
         result = await p.search("test", [MediaType.TRACK], 1)
         self.assertEqual(len(result.tracks), 1)
@@ -139,8 +176,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             schedule.assert_called_once_with([VIDEO], 2)
 
     async def test_prefetch_respects_count_and_cached_url(self):
-        p = self.player
-        self.enterContext(patch.object(yt, "PREFETCH_COUNT", 1))
+        p = await self.provider(prefetch_count=1)
         p._streams[VIDEO] = OPUS, time.time() + 1800
         self.extract.return_value = {"entries": [{"id": VIDEO}, {"id": "abcdefghijk"}]}
         tasks = []
@@ -150,3 +186,49 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tasks)
         self.assertEqual(len(tasks), 1)
         self.assertEqual(self.extract.call_count, 1)
+
+    async def test_po_token_default_and_saved_url(self):
+        entries = {entry.key: entry for entry in await self.player.get_config_entries()}
+        self.assertIs(entries[yt.CONF_USE_PO_TOKEN].default_value, False)
+        url_option = entries[yt.CONF_PO_TOKEN_SERVER_URL]
+        self.assertEqual(url_option.depends_on, yt.CONF_USE_PO_TOKEN)
+        self.assertIs(url_option.depends_on_value, True)
+        with patch.object(yt, "install_package", new_callable=AsyncMock) as install:
+            saved = await self.provider(po_token_server_url="http://unused.invalid:4416")
+            install.assert_awaited_once_with("yt-dlp[default]")
+        for provider in (self.player, saved):
+            provider.mass.http_session.get.assert_not_called()
+            args = provider._base_opts()["extractor_args"]
+            self.assertNotIn("youtubepot-bgutilhttp", args)
+            self.assertEqual(args["youtube"]["fetch_pot"], ["never"])
+
+    async def test_po_token_enabled(self):
+        for config, base in [
+            ({}, "http://127.0.0.1:4416"),
+            ({"po_token_server_url": "http://example.org:8080/"}, "http://example.org:8080"),
+        ]:
+            with patch.object(yt, "install_package", new_callable=AsyncMock) as install:
+                p = await self.provider(use_po_token_server=True, **config)
+                install.assert_awaited_with("bgutil-ytdlp-pot-provider")
+            p.mass.http_session.get.assert_called_once_with(base + "/ping", timeout=5)
+            args = p._base_opts()["extractor_args"]
+            self.assertEqual(args["youtubepot-bgutilhttp"]["base_url"], [base])
+            self.assertNotIn("fetch_pot", args["youtube"])
+
+    async def test_diagnostics_environment_override(self):
+        with patch.dict("os.environ", {"MA_YOUTUBE_DIAGNOSTICS": "0"}):
+            provider = await self.provider(youtube_diagnostics=True)
+        self.assertFalse(provider._diagnostics)
+
+    async def test_english_settings(self):
+        import json
+        from pathlib import Path
+
+        root = Path(yt.__file__).parent
+        catalog = json.loads((root / "strings.json").read_text())["config_entries"]
+        self.assertEqual(set(catalog), set(self.player.config.values))
+        for key, entry in self.player.config.values.items():
+            self.assertTrue(catalog[key]["label"].strip())
+            self.assertTrue(catalog[key]["description"].strip())
+            self.assertEqual(set(catalog[key].get("options", {})),
+                             {option.value for option in entry.options})

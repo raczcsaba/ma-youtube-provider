@@ -1,0 +1,37 @@
+{
+  "config_entries": {
+    "audio_preference": {
+      "label": "Audio preference",
+      "description": "Automatic lets yt-dlp choose the best available audio. If your preferred codec is unavailable, the player falls back to Automatic.",
+      "options": {
+        "auto": "Automatic (bestaudio)",
+        "opus": "Prefer Opus",
+        "aac": "Prefer AAC"
+      }
+    },
+    "prefetch_count": {
+      "label": "Search results to preload",
+      "description": "Prepare stream URLs for the first few results to start playback sooner. Set to 0 to turn off preloading."
+    },
+    "stream_cache_minutes": {
+      "label": "Maximum URL cache duration (minutes)",
+      "description": "Set to 0 to use YouTube’s expiration time. Only stream URLs are cached. Audio is streamed on demand."
+    },
+    "youtube_diagnostics": {
+      "label": "YouTube diagnostics (YTDIAG)",
+      "description": "Log timings and video IDs at INFO level. Video IDs can reveal your listening history."
+    },
+    "use_po_token_server": {
+      "label": "Use a PO Token server",
+      "description": "Enable this only if you already have a PO Token server running."
+    },
+    "po_token_server_url": {
+      "label": "PO Token server URL",
+      "description": "Enter the address Music Assistant can use to reach the PO Token server."
+    },
+    "cookie": {
+      "label": "YouTube cookie (optional)",
+      "description": "Leave this blank unless you need to sign in. Keep your session cookie private."
+    }
+  }
+}
