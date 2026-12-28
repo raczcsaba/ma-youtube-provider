@@ -16,6 +16,7 @@ with patch.dict("sys.modules", {
     "music_assistant.models.music_provider": SimpleNamespace(MusicProvider=object),
 }):
     import youtube as yt
+    from youtube import config, parsers, provider as provider_module
 
 VIDEO = "0tB5QLoSePo"
 
@@ -58,7 +59,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_defaults_and_format_fallbacks(self):
         self.assertEqual(self.player._prefetch_count, 3)
-        self.assertFalse(self.player._diagnostics)
+        self.assertFalse(self.player._extractor.diagnostics)
         for preference, formats, codec in [
             ("auto", [AAC, OPUS], ContentType.OPUS),
             ("aac", [AAC, OPUS], ContentType.AAC),
@@ -83,7 +84,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 stream = await p.get_stream_details(VIDEO, MediaType.TRACK)
             self.assertEqual(stream.audio_format.codec_type, ContentType.OPUS)
             self.assertEqual(stream.audio_format.bit_rate, 126)
-            self.assertLessEqual(stream.expiration, 7200 - yt.STREAM_MIN_REMAINING)
+            self.assertLessEqual(stream.expiration, 7200 - provider_module.STREAM_MIN_REMAINING)
             self.assertGreater(stream.expiration, 6500)
             self.assertEqual(self.extract.call_count, 1)
             p._streams[VIDEO] = OPUS, time.time() - 1
@@ -123,7 +124,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_extraction_can_be_retried(self):
         self.extract.side_effect = yt_dlp.utils.DownloadError("temporary failure")
-        with self.assertRaises(yt.UnplayableMediaError):
+        with self.assertRaises(provider_module.UnplayableMediaError):
             await self.player.get_stream_details(VIDEO, MediaType.TRACK)
         self.assertFalse(self.player._inflight)
         self.assertNotIn(VIDEO, self.player._streams)
@@ -133,7 +134,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.extract.call_count, 2)
 
     async def test_eviction(self):
-        with patch.object(yt, "MAX_STREAMS", 1), patch.object(yt, "MAX_METADATA", 1):
+        with patch.object(provider_module, "MAX_STREAMS", 1), patch.object(provider_module, "MAX_METADATA", 1):
             await self.player.get_track(VIDEO)
             await self.player.get_track("abcdefghijk")
             self.assertNotIn(VIDEO, self.player._streams)
@@ -181,7 +182,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.extract.return_value = {"entries": [{"id": VIDEO}, {"id": "abcdefghijk"}]}
         tasks = []
         p.mass.create_task.side_effect = lambda coro: tasks.append(asyncio.create_task(coro))
-        with patch.object(yt, "PREFETCH_DELAY", 0):
+        with patch.object(provider_module, "PREFETCH_DELAY", 0):
             await p.search("test", [MediaType.TRACK])
             await asyncio.gather(*tasks)
         self.assertEqual(len(tasks), 1)
@@ -189,16 +190,16 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_po_token_default_and_saved_url(self):
         entries = {entry.key: entry for entry in await self.player.get_config_entries()}
-        self.assertIs(entries[yt.CONF_USE_PO_TOKEN].default_value, False)
-        url_option = entries[yt.CONF_PO_TOKEN_SERVER_URL]
-        self.assertEqual(url_option.depends_on, yt.CONF_USE_PO_TOKEN)
+        self.assertIs(entries[config.CONF_USE_PO_TOKEN].default_value, False)
+        url_option = entries[config.CONF_PO_TOKEN_SERVER_URL]
+        self.assertEqual(url_option.depends_on, config.CONF_USE_PO_TOKEN)
         self.assertIs(url_option.depends_on_value, True)
-        with patch.object(yt, "install_package", new_callable=AsyncMock) as install:
+        with patch.object(provider_module, "install_package", new_callable=AsyncMock) as install:
             saved = await self.provider(po_token_server_url="http://unused.invalid:4416")
             install.assert_awaited_once_with("yt-dlp[default]")
         for provider in (self.player, saved):
             provider.mass.http_session.get.assert_not_called()
-            args = provider._base_opts()["extractor_args"]
+            args = provider._extractor._base_opts()["extractor_args"]
             self.assertNotIn("youtubepot-bgutilhttp", args)
             self.assertEqual(args["youtube"]["fetch_pot"], ["never"])
 
@@ -207,18 +208,18 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             ({}, "http://127.0.0.1:4416"),
             ({"po_token_server_url": "http://example.org:8080/"}, "http://example.org:8080"),
         ]:
-            with patch.object(yt, "install_package", new_callable=AsyncMock) as install:
+            with patch.object(provider_module, "install_package", new_callable=AsyncMock) as install:
                 p = await self.provider(use_po_token_server=True, **config)
                 install.assert_awaited_with("bgutil-ytdlp-pot-provider")
             p.mass.http_session.get.assert_called_once_with(base + "/ping", timeout=5)
-            args = p._base_opts()["extractor_args"]
+            args = p._extractor._base_opts()["extractor_args"]
             self.assertEqual(args["youtubepot-bgutilhttp"]["base_url"], [base])
             self.assertNotIn("fetch_pot", args["youtube"])
 
     async def test_diagnostics_environment_override(self):
         with patch.dict("os.environ", {"MA_YOUTUBE_DIAGNOSTICS": "0"}):
             provider = await self.provider(youtube_diagnostics=True)
-        self.assertFalse(provider._diagnostics)
+        self.assertFalse(provider._extractor.diagnostics)
 
     async def test_localized_manifest(self):
         import json
@@ -290,3 +291,18 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                         expected.get("options", {}),
                     )
             self.assertEqual(self.player.config.to_raw(), saved)
+
+
+class ParserTests(unittest.TestCase):
+    def test_links_and_plain_queries(self):
+        for prefix in ("https://youtu.be/", "https://youtube.com/shorts/", "youtube.com watch?v="):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(parsers.extract_video_id(prefix + VIDEO), VIDEO)
+        self.assertIsNone(parsers.extract_video_id("artist - song"))
+
+    def test_artist_and_title(self):
+        self.assertEqual(parsers.clean_channel("Artist - Topic"), "Artist")
+        self.assertEqual(
+            parsers.split_artist_title("Artist - Song (Official Video)", "Channel"),
+            ("Artist", "Song"),
+        )

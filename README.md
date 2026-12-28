@@ -108,6 +108,19 @@ and reopen the settings page. No provider reinstallation is needed.
 The color and monochrome SVGs use the [official YouTube brand assets](https://brand.youtube/youtube-icon).
 YouTube is a trademark of Google LLC. This independent provider uses the domain `youtube`.
 
+## Provider layout
+
+Deploy the entire `youtube/` directory together. Updating only `__init__.py`
+from a single-file release will leave the required modules missing.
+
+| Module | Responsibility |
+|---|---|
+| `__init__.py` | Music Assistant entry point, supported features and translation registration |
+| `provider.py` | Search, media items, stream resolution, caching and preloading |
+| `config.py` | Settings, defaults and audio format preferences |
+| `extractor.py` | yt-dlp requests, cookie handling and diagnostic timings |
+| `parsers.py` | Video IDs, channel names, titles and audio metadata |
+
 ## Offline tests
 
 In a separate Python 3.14 virtual environment, install `music-assistant-models==1.1.264.post1`
