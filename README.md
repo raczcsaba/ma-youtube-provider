@@ -1,16 +1,13 @@
-# YouTube (videos) – a custom Music Assistant provider
+# YouTube – a custom Music Assistant provider
 
-An unofficial music provider for [Music Assistant](https://music-assistant.io) that searches **all of YouTube**,
-not just the YouTube Music catalog, and streams the audio straight into MA.
+Search YouTube and play audio from videos directly in Music Assistant. This unofficial
+fork of [Csaba Rácz’s provider](https://github.com/raczcsaba/ma-youtube-provider)
+adds configurable audio selection, URL caching, diagnostics and Spanish translations.
 
-It's for songs that only exist as plain YouTube uploads: fan edits, covers, live recordings, remixes, old
-uploads, things never released on streaming services.
-
-- **Native MA search:** results appear in MA's normal search, in their own "YouTube (videos)" section.
+- **Native MA search:** results appear in MA's normal search, in their own "YouTube" section.
 - **Paste a link:** pasting a YouTube URL (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) into the MA search
   returns exactly that video.
-- **Fast start:** audio is streamed, not downloaded. Stream URLs for the top 3 results are resolved in the background,
-  so in testing a click started audio in about 1–2 s. Other results took about 5 s.
+- **Preloading** prepares the stream addresses of the first three results by default.
 - **Artist view:** the channel's uploads, or a search for the artist name parsed from the video title.
 - **Optional PO Token server:** off by default. Some videos may require authentication.
 
@@ -23,6 +20,13 @@ This fork targets Music Assistant **2.11.3**.
 > don't report problems with it to the Music Assistant team.
 
 ## Docker Compose installation (MA 2.11.3)
+
+For a new installation, run these commands from the directory containing your Compose file.
+
+```sh
+mkdir -p providers
+git clone https://github.com/rlibanez/music-assistant-youtube.git providers/music-assistant-youtube
+```
 
 Check the provider directory of the running image before installing or upgrading:
 
@@ -45,23 +49,25 @@ If your clone is still named `ma-youtube-provider`, keep that name in the source
 
 Run `docker compose up -d` for a new mount. For Python changes within the
 existing mount, restart the MA container. Skip the legacy injector and cron.
-Add YouTube (videos) in Marketplace once. An existing instance keeps its ID (domain `youtube`).
+Add YouTube in Marketplace once. An existing instance keeps its ID (domain `youtube`).
 Open its settings under Music sources. Advanced options may be hidden.
 This code runs with the server's permissions. Review changes before deploying.
 
 ## Provider settings
 
-Enable **Show advanced settings** to see the cache, diagnostic, PO Token and cookie options.
+Music Assistant uses the language of each connected client. English is the
+default and fallback. Spanish is included. Enable **Show advanced settings**
+to see the cache, diagnostic, PO Token and cookie options.
 
-| Setting | Default | Behavior |
-|---|---|---|
-| Audio preference | Automatic (bestaudio) | Prefer Opus or Prefer AAC prioritizes that codec when available. Both fall back to automatic selection. |
-| Search results to preload | 3 | Prepare URLs for 0–5 results. Set to 0 to disable preloading. |
-| Maximum URL cache duration (minutes) | 0 | Use YouTube’s expiration with a 10-minute safety margin, or one hour if no expiration is available. Set 1–360 to cap reuse. |
-| YouTube diagnostics (YTDIAG) | Off | Log timings and video IDs at INFO level. |
-| Use a PO Token server | Off | Enable only for an existing server. |
-| PO Token server URL | `http://127.0.0.1:4416` | Editable when the preceding switch is on. |
-| YouTube cookie (optional) | Empty | Use a private session cookie in HTTP Cookie header format only if needed. |
+| English | Español | Default | Behavior |
+|---|---|---|---|
+| Audio preference | Preferencia de audio | Automatic (bestaudio) | Prefer Opus or Prefer AAC prioritizes that codec when available. Both fall back to automatic selection. |
+| Search results to preload | Resultados que se precargan | 3 | Prepare URLs for 0–5 results. Set to 0 to disable preloading. |
+| Maximum URL cache duration (minutes) | Duración máxima de la caché de URL (minutos) | 0 | Use YouTube’s expiration with a 10-minute safety margin, or one hour if no expiration is available. Set 1–360 to cap reuse. |
+| YouTube diagnostics (YTDIAG) | Diagnóstico de YouTube (YTDIAG) | Off | Log timings and video IDs at INFO level. |
+| Use a PO Token server | Utilizar servidor PO Token | Off | Enable only for an existing server. |
+| PO Token server URL | URL del servidor PO Token | `http://127.0.0.1:4416` | Editable when the preceding switch is on. |
+| YouTube cookie (optional) | Cookie de YouTube (opcional) | Empty | Use a private session cookie in HTTP Cookie header format only if needed. |
 
 Save any changes and test a new track. The provider keeps up to 128 stream URLs
 and 1,024 entries each for videos and artists in memory, evicting the oldest
@@ -79,23 +85,44 @@ container and save. The provider installs the client plugin and checks the
 connection. An unavailable server triggers a warning. Deploy the server
 separately. Turn the switch off to disable the integration.
 
+### Translations
+
+- [youtube/strings.json](youtube/strings.json) holds the English source.
+- [youtube/translations/es.json](youtube/translations/es.json) holds Spanish.
+- [youtube/manifest.json](youtube/manifest.json) also carries the English
+  description for Marketplace before the provider loads.
+
+The provider registers its strings at setup for Docker bind mounts. MA resolves
+the description, labels, help text and audio preference titles for each client.
+MA supplies shared controls such as log level. Changing language keeps the
+same configuration keys and saved values.
+
+To add a language, copy `youtube/strings.json` to `youtube/translations/<locale>.json`
+using a locale supported by MA. Translate the text values only. Keep the keys,
+including `auto`, `opus` and `aac`, unchanged. Missing translations fall back
+to English. Deploy the whole `youtube/` directory, restart the MA container
+and reopen the settings page. No provider reinstallation is needed.
+
+### Icons
+
+The color and monochrome SVGs use the [official YouTube brand assets](https://brand.youtube/youtube-icon).
+YouTube is a trademark of Google LLC. This independent provider uses the domain `youtube`.
+
 ## Offline tests
 
 In a separate Python 3.14 virtual environment, install `music-assistant-models==1.1.264.post1`
 and `yt-dlp`, then run `python -m unittest discover -s tests -v` from the repository root.
 Tests simulate the server and network responses while using the real format selector.
+They also check translation coverage and serialize settings with MA models
+using English, Spanish and a simulated missing locale.
 
 ## How it works
 | Step | What happens |
 |---|---|
 | Search | `yt-dlp` flat search (`ytsearchN:`). About 1 s, no per-video requests. |
 | Prefetch | Stream URLs for the top 3 results by default are resolved 1 s after the last search. Search-as-you-type only prefetches the newest query. |
-| Play | Uses the cached stream URL if it's still valid, otherwise resolves one (about 1.5–4.5 s). This fork uses yt-dlp’s `bestaudio` selector and reports the selected codec, bitrate, sample rate and channel count when available. |
+| Play | Uses the cached stream URL if it's still valid, otherwise resolves one (about 1.5–4.5 s). By default, this fork uses yt-dlp’s `bestaudio` selector and reports the selected codec, bitrate, sample rate and channel count when available. |
 | Titles | Splits `Artist - Title (Official Video)` into artist and title, removes common junk tags, and falls back to the channel name. |
-
-`yt-dlp[default]` and `bgutil-ytdlp-pot-provider` are installed into MA's environment when the provider starts. A
-recreated container therefore always gets the newest yt-dlp. If YouTube breaks playback, restarting the MA add-on
-usually fixes it.
 
 `yt-dlp[default]` is installed at startup. The PO Token plugin is only requested when enabled.
 

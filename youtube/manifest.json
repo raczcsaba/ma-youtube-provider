@@ -2,11 +2,11 @@
   "type": "music",
   "domain": "youtube",
   "stage": "experimental",
-  "name": "YouTube (videos)",
-  "description": "Search all of YouTube (including video-only uploads) and stream the audio. Unofficial custom provider.",
-  "codeowners": ["@raczcsaba"],
+  "name": "YouTube",
+  "description": "Stream audio from YouTube videos.",
+  "codeowners": ["@rlibanez"],
   "credits": ["[yt-dlp](https://github.com/yt-dlp/yt-dlp)"],
   "requirements": [],
-  "documentation": "https://github.com/raczcsaba/ma-youtube-provider",
+  "documentation": "https://github.com/rlibanez/music-assistant-youtube",
   "multi_instance": false
 }

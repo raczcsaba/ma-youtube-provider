@@ -1,4 +1,4 @@
-"""YouTube (videos) - custom Music Assistant music provider.
+"""YouTube - custom Music Assistant music provider.
 
 Searches ALL of YouTube (not just the YouTube Music catalog), so video-only
 uploads show up in the normal MA search. Audio is streamed directly from
@@ -9,7 +9,7 @@ Pasting a YouTube link (watch / youtu.be / shorts / music.youtube.com) into
 the MA search returns exactly that video.
 
 Unofficial: not part of, or endorsed by, Music Assistant, YouTube or Google.
-Modified in this fork for audio selection, caching, prefetch, diagnostics and provider settings.
+Modified in this fork for audio selection, caching, prefetch, diagnostics and localized settings.
 https://github.com/raczcsaba/ma-youtube-provider (Apache-2.0)
 """
 

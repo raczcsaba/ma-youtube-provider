@@ -1,4 +1,4 @@
-YouTube (videos) - custom Music Assistant provider
+YouTube - custom Music Assistant provider
 Copyright 2026 Csaba Rácz
 
 This product includes patterns adapted from the YouTube Music provider of
@@ -12,4 +12,5 @@ External runtime dependencies (not bundled):
 - Optional: bgutil-ytdlp-pot-provider (https://github.com/Brainicism/bgutil-ytdlp-pot-provider)
 
 "YouTube" is a trademark of Google LLC. This project is not affiliated with or
-endorsed by Google, YouTube or Music Assistant. The icons are original artwork.
+endorsed by Google, YouTube or Music Assistant.
+The YouTube icons are from https://brand.youtube/youtube-icon and belong to Google LLC.

@@ -1,0 +1,40 @@
+{
+  "manifest": {
+    "description": "Reproduce el audio de vídeos de YouTube."
+  },
+  "config_entries": {
+    "audio_preference": {
+      "label": "Preferencia de audio",
+      "description": "En modo automático, yt-dlp elige el mejor audio disponible. Si falta el códec preferido, se usará el modo automático.",
+      "options": {
+        "auto": "Automático (bestaudio)",
+        "opus": "Preferir Opus",
+        "aac": "Preferir AAC"
+      }
+    },
+    "prefetch_count": {
+      "label": "Resultados que se precargan",
+      "description": "Prepara las URL de los primeros resultados para iniciar antes la reproducción. Usa 0 para desactivar la precarga."
+    },
+    "stream_cache_minutes": {
+      "label": "Duración máxima de la caché de URL (minutos)",
+      "description": "Usa 0 para respetar la caducidad de YouTube. Solo se guardan las URL en caché. El audio se transmite al reproducirlo."
+    },
+    "youtube_diagnostics": {
+      "label": "Diagnóstico de YouTube (YTDIAG)",
+      "description": "Registra tiempos e identificadores de vídeo en el nivel INFO. Estos identificadores pueden revelar tu historial de reproducción."
+    },
+    "use_po_token_server": {
+      "label": "Utilizar servidor PO Token",
+      "description": "Actívalo solo si ya tienes un servidor PO Token en funcionamiento."
+    },
+    "po_token_server_url": {
+      "label": "URL del servidor PO Token",
+      "description": "Introduce la dirección desde la que Music Assistant puede acceder al servidor PO Token."
+    },
+    "cookie": {
+      "label": "Cookie de YouTube (opcional)",
+      "description": "Deja el campo vacío salvo que necesites iniciar sesión. Mantén en privado tu cookie de sesión."
+    }
+  }
+}

@@ -220,15 +220,73 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             provider = await self.provider(youtube_diagnostics=True)
         self.assertFalse(provider._diagnostics)
 
-    async def test_english_settings(self):
+    async def test_localized_manifest(self):
         import json
         from pathlib import Path
+        from music_assistant_models.provider import ProviderManifest
+        from music_assistant_models.translations import TRANSLATION_RESOLVER
 
         root = Path(yt.__file__).parent
-        catalog = json.loads((root / "strings.json").read_text())["config_entries"]
-        self.assertEqual(set(catalog), set(self.player.config.values))
-        for key, entry in self.player.config.values.items():
-            self.assertTrue(catalog[key]["label"].strip())
-            self.assertTrue(catalog[key]["description"].strip())
-            self.assertEqual(set(catalog[key].get("options", {})),
-                             {option.value for option in entry.options})
+        manifest = ProviderManifest.from_json((root / "manifest.json").read_text())
+        self.assertEqual(manifest.name, "YouTube")
+        self.assertEqual(manifest.domain, "youtube")
+        mass = AsyncMock()
+        with patch.object(yt, "YouTubeVideoProvider"):
+            await yt.setup(mass, manifest, self.player.config)
+        mass.translations.load_provider_strings.assert_awaited_once_with("youtube", str(root))
+        english = json.loads((root / "strings.json").read_text())["manifest"]["description"]
+        spanish = json.loads((root / "translations/es.json").read_text())["manifest"]["description"]
+        self.assertEqual(manifest.to_dict()["description"], english)
+        texts = {"provider.youtube.manifest.description": spanish}
+        with TRANSLATION_RESOLVER.set(lambda key, **kwargs: texts.get(key)):
+            self.assertEqual(manifest.to_dict()["description"], spanish)
+        self.assertEqual(manifest.to_dict()["description"], english)
+
+    async def test_config_translation_coverage_and_fallback(self):
+        import json
+        from pathlib import Path
+        from music_assistant_models.translations import TRANSLATION_RESOLVER
+
+        root = Path(yt.__file__).parent
+        english = json.loads((root / "strings.json").read_text())["config_entries"]
+        spanish = json.loads((root / "translations/es.json").read_text())["config_entries"]
+        entries = self.player.config.values
+        for catalog in (english, spanish):
+            self.assertEqual(set(catalog), set(entries))
+            for key, entry in entries.items():
+                self.assertTrue(catalog[key]["label"].strip())
+                self.assertTrue(catalog[key]["description"].strip())
+                self.assertEqual(set(catalog[key].get("options", {})),
+                                 {option.value for option in entry.options})
+
+        def flatten(catalog):
+            texts = {}
+            for key, strings in catalog.items():
+                prefix = f"config_entries.{key}."
+                for field in ("label", "description"):
+                    texts[prefix + field] = strings[field]
+                for value, title in strings.get("options", {}).items():
+                    texts[prefix + "options." + value] = title
+            return texts
+
+        source = flatten(english)
+        saved = self.player.config.to_raw()
+        for language, catalog in (("en", english), ("es", spanish), ("fr", english)):
+            localized = flatten(spanish) if language == "es" else {}
+
+            def resolve(key, owner=None, params=None):
+                if owner != "provider.youtube":
+                    return None
+                return localized.get(key, source.get(key))
+
+            with self.subTest(language=language), TRANSLATION_RESOLVER.set(resolve):
+                for key, entry in entries.items():
+                    data = entry.to_dict()
+                    expected = catalog[key]
+                    self.assertEqual(data["label"], expected["label"])
+                    self.assertEqual(data["description"], expected["description"])
+                    self.assertEqual(
+                        {opt["value"]: opt["title"] for opt in data.get("options", [])},
+                        expected.get("options", {}),
+                    )
+            self.assertEqual(self.player.config.to_raw(), saved)
