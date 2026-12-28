@@ -73,6 +73,14 @@ restart the MA add-on.
 recreated container therefore always gets the newest yt-dlp. If YouTube breaks playback, restarting the MA add-on
 usually fixes it.
 
+The provider caches up to 128 stream URLs and 1,024 entries each for track metadata and
+artist names. Signed URLs are refreshed on demand ten minutes before expiry. Concurrent
+requests for the same video share the extraction.
+
+Set `MA_YOUTUBE_DIAGNOSTICS=1` in the server environment to enable `YTDIAG` messages
+at INFO level. They report extraction times and cache hits without logging signed URLs
+or search text. Diagnostics are off by default.
+
 ## Known limitations
 - Audio only (MA has no video playback).
 - Unofficial and unsupported: a future MA version may change internal APIs and break it.

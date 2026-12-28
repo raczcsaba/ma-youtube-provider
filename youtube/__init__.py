@@ -9,7 +9,7 @@ Pasting a YouTube link (watch / youtu.be / shorts / music.youtube.com) into
 the MA search returns exactly that video.
 
 Unofficial: not part of, or endorsed by, Music Assistant, YouTube or Google.
-Modified in this fork to select bestaudio and report the resolved audio format.
+Modified in this fork for audio selection, caching, prefetch and diagnostics.
 https://github.com/raczcsaba/ma-youtube-provider (Apache-2.0)
 """
 
@@ -18,9 +18,13 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import os
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from io import StringIO
+from itertools import count
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -64,6 +68,10 @@ CONF_PO_TOKEN_SERVER_URL = "po_token_server_url"
 CONF_COOKIE = "cookie"
 DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"
 PACKAGES_TO_INSTALL = ("yt-dlp[default]", "bgutil-ytdlp-pot-provider")
+
+MAX_STREAMS = 128
+MAX_METADATA = 1024
+_EVENT_IDS = count(1)
 
 PREFETCH_COUNT = 3  # resolve stream urls for this many top search results
 PREFETCH_CONCURRENCY = 2
@@ -128,6 +136,14 @@ async def get_config_entries(
             advanced=True,
         ),
     )
+
+
+def _remember(cache: dict, key: str, value: Any, limit: int) -> None:
+    """Bound each instance's cache, evicting the oldest write first."""
+    cache.pop(key, None)
+    if len(cache) >= limit:
+        del cache[next(iter(cache))]
+    cache[key] = value
 
 
 def extract_video_id(text: str) -> str | None:
@@ -215,13 +231,14 @@ class YouTubeVideoProvider(MusicProvider):
         self._pot_url = str(
             self.config.get_value(CONF_PO_TOKEN_SERVER_URL) or DEFAULT_PO_TOKEN_SERVER_URL
         ).rstrip("/")
+        self._diagnostics = os.getenv("MA_YOUTUBE_DIAGNOSTICS") == "1"
         cookie = self.config.get_value(CONF_COOKIE)
         self._netscape_cookie = to_netscape(str(cookie)) if cookie else None
         # video_id -> metadata dict (title, channel, channel_id, duration)
         self._meta: dict[str, dict[str, Any]] = {}
         # video_id -> (format dict, expires_at)
         self._streams: dict[str, tuple[dict[str, Any], float]] = {}
-        self._inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._inflight: dict[str, asyncio.Task[tuple[dict, float, dict]]] = {}
         self._artist_names: dict[str, str] = {}
         self._prefetch_sem = asyncio.Semaphore(PREFETCH_CONCURRENCY)
         self._search_gen = 0
@@ -244,28 +261,32 @@ class YouTubeVideoProvider(MusicProvider):
         if MediaType.TRACK not in media_types:
             return result
         query = search_query.strip()
-        if not query:
+        self._search_gen += 1
+        generation = self._search_gen
+        if not query or limit <= 0:
             return result
         if video_id := extract_video_id(query):
             try:
                 result.tracks = [await self.get_track(video_id)]
             except (MediaNotFoundError, UnplayableMediaError) as err:
-                self.logger.warning("Could not load %s: %s", video_id, err)
+                self.logger.warning("Could not load %s: %s", video_id, type(err).__name__)
             return result
-        count = min(max(limit, 10), 20)
-        entries = await asyncio.to_thread(self._flat_extract, f"ytsearch{count}:{query}")
-        tracks = self._tracks_from_entries(entries)
+        size = min(limit, 20)
+        entries = await asyncio.to_thread(self._flat_extract, f"ytsearch{size}:{query}", size)
+        tracks = self._tracks_from_entries(entries[:size])
         result.tracks = tracks
-        self._schedule_prefetch([t.item_id for t in tracks[:PREFETCH_COUNT]])
+        if PREFETCH_COUNT and generation == self._search_gen:
+            self._schedule_prefetch([t.item_id for t in tracks[:PREFETCH_COUNT]], generation)
         return result
 
     # ------------------------------------------------------------- items
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Get track details by video id."""
-        if prov_track_id not in self._meta:
-            await self._resolve(prov_track_id)
-        return self._track_from_meta(self._meta[prov_track_id])
+        meta = self._meta.get(prov_track_id)
+        if meta is None:
+            _, _, meta = await self._resolve(prov_track_id)
+        return self._track_from_meta(meta)
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
         """Get (minimal) artist details: a channel or a parsed artist name."""
@@ -280,7 +301,7 @@ class YouTubeVideoProvider(MusicProvider):
                 True,
             )
             name = clean_channel(info.get("channel") or info.get("title") or prov_artist_id)
-            self._artist_names[prov_artist_id] = name
+            _remember(self._artist_names, prov_artist_id, name, MAX_METADATA)
         url = (
             f"https://www.youtube.com/results?search_query={name}"
             if prov_artist_id.startswith("name:")
@@ -311,76 +332,107 @@ class YouTubeVideoProvider(MusicProvider):
 
     # ------------------------------------------------------------- streaming
 
+    @contextmanager
+    def _timed(self, operation: str, video_id: str, **fields: Any) -> Iterator[dict[str, Any]]:
+        """Log correlated timings without recording search text, URLs or credentials."""
+        if not self._diagnostics or not self.logger.isEnabledFor(logging.INFO):
+            yield fields
+            return
+        safe_id = video_id if re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id) else "-"
+        tag = f"YTDIAG id={next(_EVENT_IDS)} op={operation} video={safe_id}"
+        details = " ".join(f"{key}={value}" for key, value in fields.items())
+        self.logger.info("%s start %s", tag, details)
+        status = "ok"
+        start = time.perf_counter()
+        try:
+            yield fields
+        except (Exception, asyncio.CancelledError) as err:
+            status = type(err).__name__
+            raise
+        finally:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            details = " ".join(f"{key}={value}" for key, value in fields.items())
+            self.logger.info("%s end status=%s ms=%.1f %s", tag, status, elapsed_ms, details)
+
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return stream details (direct googlevideo url) for a video."""
         cached = self._streams.get(item_id)
-        if cached and cached[1] - time.time() > STREAM_MIN_REMAINING:
-            fmt, expires_at = cached
-        else:
-            await self._resolve(item_id, force=True)
-            fmt, expires_at = self._streams[item_id]
-        return StreamDetails(
-            provider=self.instance_id,
-            item_id=item_id,
-            audio_format=audio_format_from_stream(fmt),
-            stream_type=StreamType.HTTP,
-            path=fmt["url"],
-            can_seek=True,
-            allow_seek=True,
-            expiration=int(expires_at - time.time()),
-        )
+        remaining = cached[1] - time.time() if cached else 0
+        state = "miss" if not cached else "hit" if remaining > 0 else "stale"
+        with self._timed("stream", item_id, cache=state, ttl_s=int(remaining)) as event:
+            if cached and state == "hit":
+                fmt, expires_at = cached
+            else:
+                fmt, expires_at, _ = await self._resolve(item_id, origin="playback")
+            event["format"] = fmt.get("format_id")
+            return StreamDetails(
+                provider=self.instance_id,
+                item_id=item_id,
+                audio_format=audio_format_from_stream(fmt),
+                stream_type=StreamType.HTTP,
+                path=fmt["url"],
+                can_seek=True,
+                allow_seek=True,
+                expiration=max(1, int(expires_at - time.time())),
+            )
 
-    async def _resolve(self, video_id: str, force: bool = False) -> dict[str, Any]:
-        """Resolve metadata + best audio stream for a video (deduplicated)."""
-        if not force and video_id in self._meta and video_id in self._streams:
-            return self._streams[video_id][0]
+    async def _resolve(
+        self, video_id: str, *, origin: str = "metadata"
+    ) -> tuple[dict, float, dict]:
+        """A cancelled search must not cancel a concurrent playback request."""
         if task := self._inflight.get(video_id):
-            return await task
-        task = asyncio.create_task(self._do_resolve(video_id))
-        self._inflight[video_id] = task
-        try:
-            return await task
-        finally:
-            self._inflight.pop(video_id, None)
+            with self._timed("join", video_id, origin=origin):
+                return await asyncio.shield(task)
 
-    async def _do_resolve(self, video_id: str) -> dict[str, Any]:
-        start = time.time()
-        info, fmt = await asyncio.to_thread(self._full_extract, video_id)
-        expires_at = time.time() + DEFAULT_STREAM_URL_EXPIRATION
-        if parsed := parse_qs(urlparse(fmt["url"]).query):
-            if expire_ts := parsed.get("expire", [None])[0]:
-                expires_at = float(expire_ts)
-        self._streams[video_id] = (fmt, expires_at)
-        self._meta[video_id] = {
+        def finished(task: asyncio.Task) -> None:
+            self._inflight.pop(video_id, None)
+            if not task.cancelled():
+                task.exception()  # observe failures even if every waiter cancelled
+
+        task = asyncio.create_task(self._do_resolve(video_id, origin))
+        self._inflight[video_id] = task
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def _do_resolve(self, video_id: str, origin: str) -> tuple[dict, float, dict]:
+        with self._timed("resolve", video_id, origin=origin) as event:
+            info, fmt = await asyncio.to_thread(self._full_extract, video_id, origin)
+            event["format"] = fmt.get("format_id")
+        now = time.time()
+        # Apply the safety margin once, when caching the signed URL.
+        expiry = parse_qs(urlparse(fmt["url"]).query).get("expire", [""])[0]
+        expires_at = now + DEFAULT_STREAM_URL_EXPIRATION
+        if expiry.isdecimal():
+            expires_at = int(expiry) - STREAM_MIN_REMAINING
+        _remember(self._streams, video_id, (fmt, expires_at), MAX_STREAMS)
+        meta = {
             "id": video_id,
             "title": info.get("title") or video_id,
             "channel": info.get("channel") or info.get("uploader") or "YouTube",
             "channel_id": info.get("channel_id"),
             "duration": info.get("duration"),
         }
-        self.logger.debug(
-            "Resolved %s (%s) in %.1fs", video_id, fmt.get("format_id"), time.time() - start
-        )
-        return fmt
+        _remember(self._meta, video_id, meta, MAX_METADATA)
+        return fmt, expires_at, meta
 
-    def _schedule_prefetch(self, video_ids: list[str]) -> None:
+    def _schedule_prefetch(self, video_ids: list[str], gen: int) -> None:
         # MA searches while you type: only prefetch for the search that is
         # still the latest after PREFETCH_DELAY seconds.
-        self._search_gen += 1
-        gen = self._search_gen
 
         async def _prefetch(video_id: str) -> None:
             await asyncio.sleep(PREFETCH_DELAY)
             if gen != self._search_gen:
                 return
             async with self._prefetch_sem:
+                if gen != self._search_gen:
+                    return
                 cached = self._streams.get(video_id)
-                if cached and cached[1] - time.time() > STREAM_MIN_REMAINING:
+                if cached and cached[1] - time.time() > 0:
                     return
                 try:
-                    await self._resolve(video_id, force=True)
+                    await self._resolve(video_id, origin="prefetch")
                 except Exception as err:
-                    self.logger.debug("Prefetch of %s failed: %s", video_id, err)
+                    self.logger.debug("Prefetch of %s failed: %s", video_id, type(err).__name__)
 
         for video_id in video_ids:
             self.mass.create_task(_prefetch(video_id))
@@ -406,24 +458,33 @@ class YouTubeVideoProvider(MusicProvider):
         opts.update({"extract_flat": "in_playlist", "skip_download": True, "playlistend": max_items})
         opts.pop("noplaylist")
         with self._yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(src, download=False) or {}
+            origin = "search" if src.startswith("ytsearch") else "channel"
+            try:
+                with self._timed("yt-dlp.flat", "-", origin=origin):
+                    info = ydl.extract_info(src, download=False) or {}
+            except self._yt_dlp.utils.DownloadError as err:
+                self.logger.warning("YouTube %s failed (%s)", origin, type(err).__name__)
+                return {} if whole else []
         if whole:
             return info
         return info.get("entries") or []
 
-    def _full_extract(self, video_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _full_extract(self, video_id: str, origin: str) -> tuple[dict[str, Any], dict[str, Any]]:
         url = f"https://www.youtube.com/watch?v={video_id}"
         with self._yt_dlp.YoutubeDL(self._base_opts()) as ydl:
             try:
-                info = ydl.extract_info(url, download=False)
+                with self._timed("yt-dlp.full", video_id, origin=origin):
+                    info = ydl.extract_info(url, download=False)
             except self._yt_dlp.utils.DownloadError as err:
                 msg = str(err)
                 if "unavailable" in msg.lower() or "private" in msg.lower():
-                    raise MediaNotFoundError(msg) from err
-                raise UnplayableMediaError(msg) from err
+                    raise MediaNotFoundError(f"Video {video_id} is unavailable") from None
+                raise UnplayableMediaError(f"Could not resolve audio for {video_id}") from None
+            if not info or info.get("live_status") in ("is_upcoming", "is_live"):
+                raise UnplayableMediaError(f"Video {video_id} is not available on demand")
             selector = ydl.build_format_selector("bestaudio")
             fmt = next(selector({"formats": info.get("formats") or []}), None)
-        if not fmt:
+        if not fmt or not fmt.get("url"):
             raise UnplayableMediaError(f"No audio stream found for {video_id}")
         return info, fmt
 
@@ -432,6 +493,8 @@ class YouTubeVideoProvider(MusicProvider):
     def _tracks_from_entries(self, entries: list[dict[str, Any]]) -> list[Track]:
         tracks: list[Track] = []
         for entry in entries:
+            if not entry:
+                continue
             video_id = entry.get("id")
             if not video_id or len(video_id) != 11:
                 continue  # channel / playlist result
@@ -444,7 +507,7 @@ class YouTubeVideoProvider(MusicProvider):
                 "channel_id": entry.get("channel_id"),
                 "duration": entry.get("duration"),
             }
-            self._meta[video_id] = meta
+            _remember(self._meta, video_id, meta, MAX_METADATA)
             tracks.append(self._track_from_meta(meta))
         return tracks
 
@@ -458,11 +521,11 @@ class YouTubeVideoProvider(MusicProvider):
         else:
             artist_id = meta.get("channel_id") or "name:" + channel.replace("/", " ")
             artist_name = channel
-        self._artist_names[artist_id] = artist_name
+        _remember(self._artist_names, artist_id, artist_name, MAX_METADATA)
         cached = self._streams.get(video_id)
         audio_format = (
             audio_format_from_stream(cached[0])
-            if cached and cached[1] - time.time() > STREAM_MIN_REMAINING
+            if cached and cached[1] - time.time() > 0
             else AudioFormat()
         )
         track = Track(
