@@ -126,7 +126,11 @@ upgrading, select **Music metadata with inference** and save.
 - **Music metadata with inference** (*Metadatos musicales con inferencias*)
   uses music credits when available and otherwise
   interprets the title. For example, `AC/DC - Thunderstruck (Official Video)`
-  appears as `Thunderstruck` by `AC/DC`. A dash in a podcast title may be mistaken
+  appears as `Thunderstruck` by `AC/DC`. Compact titles such as
+  `Metallica-Master Of Puppets (Lyrics)` also work. Spaced separators take
+  priority. For a single unspaced dash, the parser looks for a capitalized
+  song title or a video label such as `(Lyrics)`. A matching channel can
+  disambiguate multiple hyphens. A dash in a podcast title may be mistaken
   for an artist separator. Different uploads can also end up with the same label.
 - **Music metadata without inference** (*Metadatos musicales sin inferencias*, default)
   uses

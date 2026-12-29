@@ -134,6 +134,24 @@ def split_artist_title(raw_title: str, channel: str) -> tuple[str | None, str]:
             if sep == " | " and artist and name.casefold() == channel.casefold():
                 # Keep both parts unless the suffix repeats the channel.
                 return None, artist
+    # Spaced separators take priority over hyphens inside artist and song names.
+    # A matching channel also disambiguates names such as "blink-182".
+    if "|" not in title:
+        dashes = list(re.finditer(r"[-–—]", title))
+        for dash in dashes:
+            artist = title[:dash.start()].strip()
+            name = title[dash.end():].strip()
+            if not artist or not name or len(artist) > MAX_ARTIST_LEN:
+                continue
+            if artist.casefold() == channel.casefold():
+                return artist, name
+            if (
+                len(dashes) == 1
+                and any(c.isalpha() for c in artist)
+                and (name[0].isupper() or (name[0].isalpha() and _JUNK_RE.search(raw_title)))
+                and title.casefold() != channel.casefold()
+            ):
+                return artist, name
     return None, title
 
 

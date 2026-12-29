@@ -109,6 +109,21 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 self.extract.assert_called_once_with("ytsearch3:Alcest live", download=False)
                 self.extract.reset_mock()
 
+    async def test_compact_hyphen_only_in_inference_mode(self):
+        title = "Metallica-Master Of Puppets (Lyrics)"
+        entry = {"id": VIDEO, "title": title, "channel": "MotherRussiaMr"}
+        for mode in ("auto", "credits", "original"):
+            with self.subTest(mode=mode):
+                player = await self.provider(metadata_mode=mode, prefetch_count=0)
+                self.extract.return_value = {"entries": [entry]}
+                result = await player.search("Metallica", [MediaType.TRACK])
+                self.extract.return_value = {**entry, "formats": [OPUS]}
+                expected = ("Master Of Puppets", "Metallica") if mode == "auto" else (
+                    title, entry["channel"]
+                )
+                for track in (result.tracks[0], await player.get_track(VIDEO)):
+                    self.assertEqual((track.name, track.artists[0].name), expected)
+
     async def test_default_preserves_channel_until_artist_credits_arrive(self):
         player = await self.provider(prefetch_count=0)
         title = "Die Spitz - Full Performance (Live on KEXP)"
@@ -582,6 +597,22 @@ class ParserTests(unittest.TestCase):
             parsers.split_artist_title("Artist - Song (Official Video)", "Channel"),
             ("Artist", "Song"),
         )
+
+    def test_compact_artist_separator(self):
+        for title, channel, expected in [
+            ("Artist-Song", "Label", ("Artist", "Song")),
+            ("Alcest–Améthyste", "Label", ("Alcest", "Améthyste")),
+            ("artist-song (Lyrics)", "Label", ("artist", "song")),
+            ("blink-182", "Label", (None, "blink-182")),
+            ("blink-182-All The Small Things", "blink-182", ("blink-182", "All The Small Things")),
+            ("Jay-Z - Song", "Label", ("Jay-Z", "Song")),
+            ("Jay-Z", "Jay-Z", (None, "Jay-Z")),
+            ("Artist - Half-Life", "Label", ("Artist", "Half-Life")),
+            ("Post-rock", "Label", (None, "Post-rock")),
+            ("2026-09-30 Concert", "Label", (None, "2026-09-30 Concert")),
+        ]:
+            with self.subTest(title=title):
+                self.assertEqual(parsers.split_artist_title(title, channel), expected)
 
     def test_select_largest_measured_thumbnail(self):
         base = f"https://i.ytimg.com/vi/{VIDEO}/"
