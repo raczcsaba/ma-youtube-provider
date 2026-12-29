@@ -28,6 +28,22 @@ _LEADING_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _LIVE_LABEL_RE = re.compile(r"\(official live video\)", re.IGNORECASE)
+_MUSIC_LABEL_RE = re.compile(
+    r"[\[(【]\s*(?:official\s+video|(?:official\s+)?(?:lyrics?(?:\s+video)?|music\s+video|"
+    r"audio(?:\s+only)?|art\s+track|live\s+video))\s*[\])】]",
+    re.IGNORECASE,
+)
+_MONTH = (
+    r"(?:jan(?:uary)?|ene(?:ro)?|feb(?:ruary|rero)?|mar(?:ch|zo)?|apr(?:il)?|abr(?:il)?|"
+    r"may(?:o)?|jun(?:e|io)?|jul(?:y|io)?|aug(?:ust)?|ago(?:sto)?|sep(?:t(?:ember|iembre)?)?|"
+    r"oct(?:ober|ubre)?|nov(?:ember|iembre)?|dec(?:ember)?|dic(?:iembre)?)\.?"
+)
+_DATE_PREFIX_RE = re.compile(
+    r"^(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{2,4}|"
+    rf"\d{{1,2}}\s+(?:de\s+)?{_MONTH}\s+(?:de\s+)?\d{{2,4}}|"
+    rf"{_MONTH}\s+\d{{1,2}},?\s+\d{{2,4}})\b",
+    re.IGNORECASE,
+)
 _CONCERT_RE = re.compile(
     r"^(?P<artist>[^|,()]+?),?\s+(?P<title>(?:full\s+)?live\s+(?:at|from)\s+.+)$",
     re.IGNORECASE,
@@ -106,6 +122,8 @@ def split_artist_title(raw_title: str, channel: str) -> tuple[str | None, str]:
     """
     title = _LIVE_LABEL_RE.sub("(Live)", raw_title)
     title = _LEADING_TAG_RE.sub("", title).strip() or title
+    if _DATE_PREFIX_RE.match(title):
+        return None, raw_title
     title = _JUNK_RE.sub("", title).strip() or raw_title
     # Match the concert before splitting venue names such as AB - Ancienne Belgique.
     if match := _CONCERT_RE.fullmatch(title):
@@ -136,22 +154,24 @@ def split_artist_title(raw_title: str, channel: str) -> tuple[str | None, str]:
                 return None, artist
     # Spaced separators take priority over hyphens inside artist and song names.
     # A matching channel also disambiguates names such as "blink-182".
-    if "|" not in title:
+    if "|" not in title and title.casefold() != channel.casefold():
         dashes = list(re.finditer(r"[-–—]", title))
         for dash in dashes:
+            if dash.start() > MAX_ARTIST_LEN:
+                break
             artist = title[:dash.start()].strip()
             name = title[dash.end():].strip()
-            if not artist or not name or len(artist) > MAX_ARTIST_LEN:
+            if not artist or not name:
                 continue
             if artist.casefold() == channel.casefold():
                 return artist, name
-            if (
-                len(dashes) == 1
-                and any(c.isalpha() for c in artist)
-                and (name[0].isupper() or (name[0].isalpha() and _JUNK_RE.search(raw_title)))
-                and title.casefold() != channel.casefold()
-            ):
-                return artist, name
+            # Short prefixes can be part of a compound name such as Wu-Tang Clan.
+            if len(dashes) == 1 and any(c.isalpha() for c in artist):
+                multiword = len(artist) >= 3 and name[0].isupper() and len(name.split()) > 1
+                if multiword or (name[0].isalpha() and _MUSIC_LABEL_RE.search(raw_title)):
+                    return artist, name
+        if dashes:
+            return None, raw_title
     return None, title
 
 

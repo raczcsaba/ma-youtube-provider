@@ -128,10 +128,12 @@ upgrading, select **Music metadata with inference** and save.
   interprets the title. For example, `AC/DC - Thunderstruck (Official Video)`
   appears as `Thunderstruck` by `AC/DC`. Compact titles such as
   `Metallica-Master Of Puppets (Lyrics)` also work. Spaced separators take
-  priority. For a single unspaced dash, the parser looks for a capitalized
-  song title or a video label such as `(Lyrics)`. A matching channel can
-  disambiguate multiple hyphens. A dash in a podcast title may be mistaken
-  for an artist separator. Different uploads can also end up with the same label.
+  priority. A matching channel can disambiguate compact titles, even with
+  multiple hyphens. Otherwise, a single compact dash needs a music label
+  such as `(Lyrics)` or a capitalized, multiword song title with an artist
+  prefix of at least three characters. This keeps names like `Wu-Tang Clan`
+  intact. Titles starting with common numeric, English or Spanish dates
+  keep their original wording. Inference can still misidentify ambiguous titles.
 - **Music metadata without inference** (*Metadatos musicales sin inferencias*, default)
   uses
   `track` for the song title and `artists` or `artist` for the performers. Each

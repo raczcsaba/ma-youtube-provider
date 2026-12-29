@@ -600,8 +600,14 @@ class ParserTests(unittest.TestCase):
 
     def test_compact_artist_separator(self):
         for title, channel, expected in [
-            ("Artist-Song", "Label", ("Artist", "Song")),
-            ("Alcest–Améthyste", "Label", ("Alcest", "Améthyste")),
+            ("Artist-Song", "Label", (None, "Artist-Song")),
+            ("Metallica-One (Lyrics)", "Label", ("Metallica", "One")),
+            ("Metallica-One [Official Audio]", "Label", ("Metallica", "One")),
+            ("Metallica-One (HD)", "Label", (None, "Metallica-One (HD)")),
+            ("Metallica-Master Of Puppets", "Label", ("Metallica", "Master Of Puppets")),
+            ("AC/DC-Thunderstruck", "ac/dc", ("AC/DC", "Thunderstruck")),
+            ("AC/DC-Thunderstruck", "Label", (None, "AC/DC-Thunderstruck")),
+            ("Alcest–Améthyste (Official Video)", "Label", ("Alcest", "Améthyste")),
             ("artist-song (Lyrics)", "Label", ("artist", "song")),
             ("blink-182", "Label", (None, "blink-182")),
             ("blink-182-All The Small Things", "blink-182", ("blink-182", "All The Small Things")),
@@ -613,6 +619,20 @@ class ParserTests(unittest.TestCase):
         ]:
             with self.subTest(title=title):
                 self.assertEqual(parsers.split_artist_title(title, channel), expected)
+
+    def test_compound_names_on_unrelated_channels(self):
+        for title in ("Jay-Z", "blink-182", "Wu-Tang Clan", "Post-Rock", "2026-09-30"):
+            with self.subTest(title=title):
+                self.assertEqual(parsers.split_artist_title(title, "Label"), (None, title))
+
+    def test_dates_are_not_artists(self):
+        for date in ("30 Sep 26", "2026-09-30", "30/09/2026", "September 30, 2026",
+                     "30 sept. 2026", "30 de septiembre de 2026"):
+            for suffix in (" - Le Trianon / Paris - Josephine Olivia / Amenra", " Live at Paris"):
+                title = date + suffix
+                with self.subTest(title=title):
+                    self.assertEqual(parsers.split_artist_title(title, "Nagache"), (None, title))
+        self.assertEqual(parsers.split_artist_title("1975 - Song", "Label"), ("1975", "Song"))
 
     def test_select_largest_measured_thumbnail(self):
         base = f"https://i.ytimg.com/vi/{VIDEO}/"
