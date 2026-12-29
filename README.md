@@ -1,12 +1,15 @@
 # YouTube – a custom Music Assistant provider
 
-Search YouTube and play audio from videos directly in Music Assistant. This unofficial
+Search YouTube and play audio from videos and public playlists in Music Assistant. This unofficial
 fork of [Csaba Rácz’s provider](https://github.com/raczcsaba/ma-youtube-provider)
 adds configurable audio selection, URL caching, diagnostics and Spanish translations.
 
 - **Native MA search:** results appear in MA's normal search, in their own "YouTube" section.
-- **Paste a link:** pasting a YouTube URL (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) into the MA search
-  returns exactly that video.
+- **Public playlists** appear in All and Playlists searches by default. Search by name,
+  open a playlist and use MA's play, shuffle or queue controls.
+- **Video links** (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) open the video if
+  the search client and server preserve its ID. MA 2.11.3 can lowercase search text,
+  which can break case-sensitive YouTube IDs.
 - **Video thumbnails** use the largest measured image reported by yt-dlp. If dimensions
   are missing, the provider uses yt-dlp’s primary thumbnail or falls back to `hqdefault.jpg`.
   Playback or preloading can improve the cached image for later views. Selecting an
@@ -69,6 +72,7 @@ to see the cache, diagnostic, PO Token and cookie options.
 | Audio preference | Preferencia de audio | Automatic (bestaudio) | Prefer Opus or Prefer AAC prioritizes that codec when available. Both fall back to automatic selection. |
 | Metadata handling | Tratamiento de metadatos | Music metadata without inference | Choose how the provider presents titles and artists in search and playback. |
 | Enable YouTube recommendations | Activar recomendaciones de YouTube | On | Use YouTube Mix for similar tracks and continuous playback. |
+| Search YouTube playlists | Buscar listas de reproducción de YouTube | On | Include public playlists when MA requests them. |
 | Search results to preload | Resultados que se precargan | 3 | Prepare URLs for 0–5 results. Set to 0 to disable search preloading. |
 | Maximum URL cache duration (minutes) | Duración máxima de la caché de URL (minutos) | 0 | Use YouTube’s expiration with a 10-minute safety margin, or one hour if no expiration is available. Set 1–360 to cap reuse. |
 | YouTube diagnostics (YTDIAG) | Diagnóstico de YouTube (YTDIAG) | Off | Log timings and video IDs at INFO level. |
@@ -80,6 +84,35 @@ Save any changes and test a new track. The provider keeps up to 128 stream URLs
 and 1,024 entries each for videos and artists in memory, evicting the oldest
 writes first. Music Assistant maintains its own cache. The provider streams
 audio on demand and leaves pause behavior to MA.
+
+### Public YouTube playlists
+
+Search for a name such as `Alcest Kodama` in **All** or **Playlists**. Look for
+the playlist title, channel and thumbnail. Open it to play or shuffle the
+whole list, play a single track or add selections to the queue. MA manages
+these actions. Videos keep their original order, including repeated entries.
+
+**Search YouTube playlists** defaults to on, including existing installations.
+When MA requests both tracks and playlists, the two searches run in parallel,
+with up to 20 results of each type. The provider waits up to five seconds for
+playlist search. If that lookup fails, video results are still available.
+Turn the setting off to skip playlist searches. Already known playlists remain
+playable. This setting is independent of YouTube Mix and search preloading.
+MA may continue to show cached results after settings change.
+
+Only ordinary public playlists with `PL` IDs are supported. Search by name
+because the MA search box can alter playlist links. A video link containing
+both `v` and `list` still targets the video. Playlist search and listing use
+anonymous requests, even if a playback cookie is configured. The provider
+offers read-only access and does not sync your YouTube account.
+
+Opening a playlist fetches its full list of lightweight video entries once.
+Large playlists can take several seconds. The provider skips entries marked
+private, deleted, live, upcoming or otherwise restricted before dividing
+the list into pages of 100 for MA. Actual availability can change at playback.
+Listing never resolves audio URLs. Concurrent requests share the same lookup.
+The provider caches up to eight lists in memory for ten minutes. Refreshing
+the track list in MA requests a new copy.
 
 ### YouTube recommendations
 
@@ -223,6 +256,7 @@ from a single-file release will leave the required modules missing.
 |---|---|
 | `__init__.py` | Music Assistant entry point, supported features and translation registration |
 | `provider.py` | Search, media items, stream resolution, caching and preloading |
+| `playlists.py` | Public playlist search filter, read-only metadata and lightweight track listings |
 | `config.py` | Settings, defaults and audio format preferences |
 | `extractor.py` | yt-dlp requests, cookie handling and diagnostic timings |
 | `parsers.py` | Video IDs, channel names, titles and audio metadata |
@@ -250,7 +284,7 @@ It also checks English and Spanish settings and the fallback for other languages
 ## How it works
 | Step | What happens |
 |---|---|
-| Search | `yt-dlp` flat search (`ytsearchN:`). About 1 s, no per-video requests. |
+| Search | Flat video search (`ytsearchN:`) and a separate playlist search when requested. Neither resolves audio. |
 | Prefetch | Stream URLs for the top 3 results by default are resolved 1 s after the last search. Search-as-you-type only prefetches the newest query. |
 | Play | Uses the cached stream URL if it's still valid, otherwise resolves one (about 1.5–4.5 s). By default, this fork uses yt-dlp’s `bestaudio` selector and reports the selected codec, bitrate, sample rate and channel count when available. |
 | Titles | With inference enabled, splits `Artist - Title (Official Video)` into artist and title, removes common junk tags, and falls back to the channel name. |
@@ -286,7 +320,9 @@ do not add them together. Video IDs are logged and can reveal listening history.
 - `join` waits for an existing resolution instead of starting another.
 - `resolve` includes worker scheduling, yt-dlp setup, extraction and format selection.
 - `yt-dlp.full` times the actual extract_info call for playback, metadata,
-  pasted links or search preloading. `yt-dlp.flat` is a search, channel or mix lookup.
+  pasted links or search preloading. `yt-dlp.flat` is a search, channel, playlist or mix lookup.
+  Look for `origin=playlist_search` when searching by name and `origin=playlist`
+  when loading a playlist from YouTube.
 - `mix` measures a YouTube Mix lookup for a seed video. Check whether
   `origin=prefetch` overlaps `resolve` for the same video ID. An explicit
   request that starts a new lookup uses `origin=similar`.

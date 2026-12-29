@@ -26,6 +26,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemImage,
     MediaItemLink,
+    Playlist,
     ProviderMapping,
     SearchResults,
     Track,
@@ -33,10 +34,11 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.helpers.util import install_package
 from music_assistant.models.music_provider import MusicProvider
 
-from . import config
+from . import config, playlists
 from .extractor import YouTubeExtractor, to_netscape
 from .parsers import (
     audio_format_from_stream,
@@ -53,6 +55,8 @@ from .parsers import (
 PO_TOKEN_PLUGIN = "bgutil-ytdlp-pot-provider"
 MAX_STREAMS = 128
 MAX_METADATA = 1024
+MAX_PLAYLISTS = 8
+PLAYLIST_TTL = 10 * 60
 MAX_MIXES = 32
 MIX_TTL = 15 * 60
 MIX_SIZE = 25  # MA 2.11 requests up to 25 similar tracks per seed.
@@ -114,6 +118,8 @@ class YouTubeVideoProvider(MusicProvider):
         # video_id -> (format dict, expires_at)
         self._streams: dict[str, tuple[dict[str, Any], float]] = {}
         self._inflight: dict[str, asyncio.Task[tuple[dict, float, dict]]] = {}
+        self._playlists: dict[str, tuple[float, playlists.PlaylistSnapshot]] = {}
+        self._playlist_requests: dict[str, asyncio.Task[playlists.PlaylistSnapshot]] = {}
         self._mixes: dict[str, tuple[float, list[str]]] = {}
         self._mix_requests: dict[str, asyncio.Task[list[str]]] = {}
         self._album_years: dict[str, int] = {}
@@ -133,31 +139,117 @@ class YouTubeVideoProvider(MusicProvider):
 
     # ------------------------------------------------------------------ search
 
+    @property
+    def supported_media_types(self) -> set[MediaType]:
+        """The provider serves these types without syncing a user library."""
+        return {MediaType.TRACK, MediaType.PLAYLIST}
+
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 5
     ) -> SearchResults:
-        """Search YouTube videos (returned as tracks)."""
+        """Run independent video and public playlist searches when MA requests both."""
         result = SearchResults()
-        if MediaType.TRACK not in media_types:
-            return result
         query = search_query.strip()
-        self._search_gen += 1
-        generation = self._search_gen
-        if not query or limit <= 0:
+        videos = MediaType.TRACK in media_types
+        lists = MediaType.PLAYLIST in media_types and self.config.get_value(
+            config.CONF_PLAYLISTS, True
+        )
+        if not query or limit <= 0 or not (videos or lists):
             return result
+        if videos:
+            self._search_gen += 1
         if video_id := extract_video_id(query):
-            try:
-                result.tracks = [await self._get_track(video_id, origin="search")]
-            except (MediaNotFoundError, UnplayableMediaError) as err:
-                self.logger.warning("Could not load %s: %s", video_id, type(err).__name__)
+            if videos:
+                try:
+                    result.tracks = [await self._get_track(video_id, origin="search")]
+                except (MediaNotFoundError, UnplayableMediaError) as err:
+                    self.logger.warning("Could not load %s: %s", video_id, type(err).__name__)
             return result
         size = min(limit, 20)
+        if videos and lists:
+            result.tracks, result.playlists = await asyncio.gather(
+                self._search_videos(query, size, self._search_gen),
+                self._search_playlists(query, size),
+            )
+        elif videos:
+            result.tracks = await self._search_videos(query, size, self._search_gen)
+        else:
+            result.playlists = await self._search_playlists(query, size)
+        return result
+
+    async def _search_videos(self, query: str, size: int, generation: int) -> list[Track]:
         entries = await asyncio.to_thread(self._extractor.flat_extract, f"ytsearch{size}:{query}", size)
         tracks = self._tracks_from_entries(entries[:size])
-        result.tracks = tracks
         if self._prefetch_count and generation == self._search_gen:
             self._schedule_prefetch([t.item_id for t in tracks[:self._prefetch_count]], generation)
-        return result
+        return tracks
+
+    async def _search_playlists(self, query: str, size: int) -> list[Playlist]:
+        results: dict[str, Playlist] = {}
+        try:
+            # Leave headroom for MA's global search timeout when YouTube is slow.
+            async with asyncio.timeout(5):
+                entries = await asyncio.to_thread(
+                    self._extractor.flat_extract, playlists.search_url(query), size
+                )
+            for entry in entries[:size]:
+                if (info := playlists.PlaylistInfo.parse(entry)) and info.item_id not in results:
+                    results[info.item_id] = info.as_playlist(self.domain, self.instance_id)
+        except Exception as err:
+            # A change in the playlist search response must not hide video results.
+            self.logger.warning("YouTube playlist search failed (%s)", type(err).__name__)
+        return list(results.values())
+
+    # ------------------------------------------------------------- public playlists
+
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Return a read-only public playlist, independent of YouTube Mix."""
+        snapshot = await self._playlist_snapshot(prov_playlist_id)
+        return snapshot.info.as_playlist(self.domain, self.instance_id)
+
+    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
+        """Serve zero-based pages from one snapshot. MA stops at the first empty page."""
+        if page < 0:
+            return []
+        snapshot = await self._playlist_snapshot(
+            prov_playlist_id, refresh=page == 0 and BYPASS_CACHE.get()
+        )
+        start = page * playlists.PAGE_SIZE
+        tracks = []
+        for position, entry in enumerate(snapshot.entries[start:start + playlists.PAGE_SIZE], start + 1):
+            # Avoid evicting search and mix metadata when listing thousands of videos.
+            cached = self._meta.get(entry["id"])
+            track = self._track_from_meta(cached if cached and cached.get("_full") else entry)
+            track.position = position
+            tracks.append(track)
+        return tracks
+
+    async def _playlist_snapshot(
+        self, playlist_id: str, *, refresh: bool = False
+    ) -> playlists.PlaylistSnapshot:
+        """Share extraction across concurrent detail and listing requests."""
+        if not playlists.PLAYLIST_ID.fullmatch(playlist_id):
+            raise MediaNotFoundError("Invalid YouTube playlist ID")
+        task = self._playlist_requests.get(playlist_id)
+        if task is None:
+            cached = self._playlists.get(playlist_id)
+            if not refresh and cached and cached[0] > time.monotonic():
+                return cached[1]
+
+            def finished(done: asyncio.Task[playlists.PlaylistSnapshot]) -> None:
+                self._playlist_requests.pop(playlist_id, None)
+                if not done.cancelled() and done.exception() is None:
+                    _remember(
+                        self._playlists, playlist_id,
+                        (time.monotonic() + PLAYLIST_TTL, done.result()), MAX_PLAYLISTS,
+                    )
+
+            task = asyncio.create_task(
+                asyncio.to_thread(playlists.load_playlist, self._extractor, playlist_id)
+            )
+            self._playlist_requests[playlist_id] = task
+            task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     # ------------------------------------------------------------- items
 

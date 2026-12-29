@@ -5,8 +5,8 @@ uploads show up in the normal MA search. Audio is streamed directly from
 YouTube via yt-dlp (no download). Stream URLs for the top search results are
 resolved in the background, so clicking a result starts almost instantly.
 
-Pasting a YouTube link (watch / youtu.be / shorts / music.youtube.com) into
-the MA search returns exactly that video.
+Public playlists can be found by name. Video links target individual videos
+when MA preserves the original video ID.
 
 Unofficial: not part of, or endorsed by, Music Assistant, YouTube or Google.
 Modified in this fork for audio selection, caching, prefetch, diagnostics and localized settings.
