@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import unittest
+from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -13,6 +14,7 @@ from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ContentType, MediaType
 
 with patch.dict("sys.modules", {
+    "music_assistant.controllers.cache": SimpleNamespace(BYPASS_CACHE=ContextVar("bypass", default=False)),
     "music_assistant.helpers.util": SimpleNamespace(install_package=AsyncMock()),
     "music_assistant.models.music_provider": SimpleNamespace(MusicProvider=object),
 }):
@@ -36,7 +38,7 @@ AAC = audio_format("140", "m4a", "mp4a.40.2", 129.472, 44100)
 OPUS = audio_format("251", "webm", "opus", 125.826, 48000)
 
 
-class ProviderTests(unittest.IsolatedAsyncioTestCase):
+class ProviderTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.enterContext(patch.object(asyncio, "to_thread", inline))
         self.extract = self.enterContext(patch.object(
@@ -58,6 +60,8 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         await p.handle_async_init()
         return p
 
+
+class ProviderTests(ProviderTestCase):
     async def test_mix_capability_is_per_instance_and_defaults_on(self):
         off = await self.provider(youtube_recommendations=False)
         feature = yt.ProviderFeature.SIMILAR_TRACKS

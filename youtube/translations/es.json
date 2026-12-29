@@ -25,6 +25,10 @@
       "label": "Activar recomendaciones de YouTube",
       "description": "Usa las mezclas de YouTube para sugerir canciones similares y ofrecer reproducción continua. El proveedor puede precargar una mezcla mientras obtiene los datos de la canción. Music Assistant controla la reproducción automática. Desactiva esta opción para dejar las recomendaciones en manos de otros proveedores."
     },
+    "youtube_playlists": {
+      "label": "Buscar listas de reproducción de YouTube",
+      "description": "Incluye listas de reproducción públicas de YouTube en los resultados de búsqueda. Desactiva esta opción para evitar la consulta adicional. Las recomendaciones de YouTube Mix se configuran por separado."
+    },
     "prefetch_count": {
       "label": "Resultados que se precargan",
       "description": "Prepara las URL de los primeros resultados para iniciar antes la reproducción. Usa 0 para desactivar la precarga de resultados."

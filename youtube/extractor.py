@@ -80,14 +80,22 @@ class YouTubeExtractor:
             opts["cookiefile"] = StringIO(self.netscape_cookie)
         return opts
 
-    def flat_extract(self, src: str, max_items: int = 20, whole: bool = False) -> Any:
+    def flat_extract(self, src: str, max_items: int | None = 20, whole: bool = False) -> Any:
         opts = self._base_opts()
         opts.update({"extract_flat": "in_playlist", "skip_download": True, "playlistend": max_items})
         opts.pop("noplaylist")
+        origin = "search" if src.startswith("ytsearch") else "channel"
+        if "&list=RD" in src:
+            origin = "mix"
+        elif src.startswith("https://www.youtube.com/results?"):
+            origin = "playlist_search"
+            opts.update(socket_timeout=4, extractor_retries=0)
+        elif src.startswith("https://www.youtube.com/playlist?"):
+            origin = "playlist"
+        if origin in ("playlist_search", "playlist"):
+            # Never expose account playlists, even when playback uses a cookie.
+            opts.pop("cookiefile", None)
         with self._yt_dlp.YoutubeDL(opts) as ydl:
-            origin = "search" if src.startswith("ytsearch") else "channel"
-            if "&list=RD" in src:
-                origin = "mix"
             try:
                 with self.timed("yt-dlp.flat", "-", origin=origin):
                     info = ydl.extract_info(src, download=False) or {}
