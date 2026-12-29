@@ -66,6 +66,7 @@ to see the cache, diagnostic, PO Token and cookie options.
 | English | Español | Default | Behavior |
 |---|---|---|---|
 | Audio preference | Preferencia de audio | Automatic (bestaudio) | Prefer Opus or Prefer AAC prioritizes that codec when available. Both fall back to automatic selection. |
+| Metadata handling | Tratamiento de metadatos | Music metadata without inference | Choose how the provider presents titles and artists in search and playback. |
 | Search results to preload | Resultados que se precargan | 3 | Prepare URLs for 0–5 results. Set to 0 to disable preloading. |
 | Maximum URL cache duration (minutes) | Duración máxima de la caché de URL (minutos) | 0 | Use YouTube’s expiration with a 10-minute safety margin, or one hour if no expiration is available. Set 1–360 to cap reuse. |
 | YouTube diagnostics (YTDIAG) | Diagnóstico de YouTube (YTDIAG) | Off | Log timings and video IDs at INFO level. |
@@ -103,7 +104,7 @@ same configuration keys and saved values.
 
 To add a language, copy `youtube/strings.json` to `youtube/translations/<locale>.json`
 using a locale supported by MA. Translate the text values only. Keep the keys,
-including `auto`, `opus` and `aac`, unchanged. Missing translations fall back
+including `auto`, `credits`, `original`, `opus` and `aac`, unchanged. Missing translations fall back
 to English. Deploy the whole `youtube/` directory, restart the MA container
 and reopen the settings page. No provider reinstallation is needed.
 
@@ -111,6 +112,71 @@ and reopen the settings page. No provider reinstallation is needed.
 
 The color and monochrome SVGs use the [official YouTube brand assets](https://brand.youtube/youtube-icon).
 YouTube is a trademark of Google LLC. This independent provider uses the domain `youtube`.
+
+## Music metadata
+
+Choose **Metadata handling** in the YouTube provider settings. Save the change
+and run a new search. Previously cached results or queued tracks may retain their
+earlier labels.
+
+The default applies when there is no stored `metadata_mode` value. Music Assistant
+may omit settings that matched the previous default. To keep title inference after
+upgrading, select **Music metadata with inference** and save.
+
+- **Music metadata with inference** (*Metadatos musicales con inferencias*)
+  uses music credits when available and otherwise
+  interprets the title. For example, `AC/DC - Thunderstruck (Official Video)`
+  appears as `Thunderstruck` by `AC/DC`. Compact titles such as
+  `Metallica-Master Of Puppets (Lyrics)` also work. Spaced separators take
+  priority. A matching channel can disambiguate compact titles, even with
+  multiple hyphens. Otherwise, a single compact dash needs a music label
+  such as `(Lyrics)` or a capitalized, multiword song title with an artist
+  prefix of at least three characters. This keeps names like `Wu-Tang Clan`
+  intact. Titles starting with common numeric, English or Spanish dates
+  keep their original wording. Inference can still misidentify ambiguous titles.
+- **Music metadata without inference** (*Metadatos musicales sin inferencias*, default)
+  uses
+  `track` for the song title and `artists` or `artist` for the performers. Each
+  missing field falls back independently to the unmodified video title or channel.
+  For example, a title beginning with `30 Sep 26 -` stays intact when no song title
+  is supplied. Quick searches may initially show the video title and channel.
+  Later views can display credits once track details, preloading or playback supply them.
+- **Keep original YouTube titles** (*Conservar títulos originales de YouTube*)
+  uses the video title verbatim and displays
+  the channel as the artist, even after preloading. This is useful for interviews,
+  podcasts and uploads with similar titles. The channel can be a label or festival.
+
+All three modes send the same search terms to YouTube and keep the same video IDs,
+thumbnails and audio selection. The setting affects how the provider presents
+results. It does not change the search query or request extra data.
+
+With inference enabled, the provider
+recognizes concert titles such as `Artist Live at Venue` and keeps live versions distinct
+from studio recordings. A channel can belong to a festival or label, so it serves as
+the artist only when the title and structured credits provide no better match.
+
+### Track details
+
+Text searches still use lightweight results and the configured prefetch count.
+When Music Assistant requests an individual track, the provider fetches full
+details if it only has a search result. It shares the extraction with concurrent
+preloading or playback and caches the result even if the video has no music
+credits. If audio resolution fails temporarily, the search details remain
+available and the next request can retry.
+
+Full details can include song and artist credits, album, description, genres,
+disc and track numbers, language and named chapters with timestamps. The provider
+supplies links to the video and, when its ID is available, the publishing channel.
+The YouTube upload date is stored as ISO `upload_date` in the source mapping's
+`details` JSON. Music Assistant clients decide which fields to display. Chapters
+do not create separate tracks. When Music Assistant opens a track, the provider
+resolves its album credit locally using the album name, artist and cached year.
+These credits have no YouTube playlist ID, so the album remains informational
+with no playback or track list.
+
+The release date takes priority over the copyright year for the album year.
+If only the year is known, it is shown on the album without inventing a track date.
+The upload date and YouTube categories are never used as release dates or genres.
 
 ## Provider layout
 
@@ -151,7 +217,7 @@ It also checks English and Spanish settings and the fallback for other languages
 | Search | `yt-dlp` flat search (`ytsearchN:`). About 1 s, no per-video requests. |
 | Prefetch | Stream URLs for the top 3 results by default are resolved 1 s after the last search. Search-as-you-type only prefetches the newest query. |
 | Play | Uses the cached stream URL if it's still valid, otherwise resolves one (about 1.5–4.5 s). By default, this fork uses yt-dlp’s `bestaudio` selector and reports the selected codec, bitrate, sample rate and channel count when available. |
-| Titles | Splits `Artist - Title (Official Video)` into artist and title, removes common junk tags, and falls back to the channel name. |
+| Titles | With inference enabled, splits `Artist - Title (Official Video)` into artist and title, removes common junk tags, and falls back to the channel name. |
 
 `yt-dlp[default]` is installed at startup. The PO Token plugin is only requested when enabled.
 

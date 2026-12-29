@@ -1,6 +1,7 @@
 """Offline provider tests with MA models and yt-dlp, without running a server."""
 
 import asyncio
+import json
 import logging
 import time
 import unittest
@@ -86,6 +87,266 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         result = await self.player.search("https://youtu.be/" + VIDEO, [MediaType.TRACK])
         self.assertEqual(result.tracks[0].metadata.images[0].path, base + "hqdefault.jpg")
         self.extract.assert_called_once()
+
+    async def test_default_and_explicit_metadata_modes_in_search(self):
+        self.assertEqual(self.player.config.get_value(config.CONF_METADATA_MODE), "credits")
+        entry = {
+            "id": VIDEO, "title": "ALCEST - Améthyste (OFFICIAL LIVE VIDEO)",
+            "channel": "Nuclear Blast Official", "channel_id": "UC-label",
+        }
+        self.extract.return_value = {"entries": [entry]}
+        for mode, title, artist in [
+            ({}, entry["title"], entry["channel"]),
+            ({"metadata_mode": "auto"}, "Améthyste (Live)", "ALCEST"),
+            ({"metadata_mode": "original"}, entry["title"], entry["channel"]),
+        ]:
+            with self.subTest(mode=mode):
+                player = await self.provider(prefetch_count=0, **mode)
+                result = await player.search("Alcest live", [MediaType.TRACK], 3)
+                track = result.tracks[0]
+                self.assertEqual((track.name, track.artists[0].name), (title, artist))
+                self.assertEqual(track.item_id, VIDEO)
+                self.extract.assert_called_once_with("ytsearch3:Alcest live", download=False)
+                self.extract.reset_mock()
+
+    async def test_compact_hyphen_only_in_inference_mode(self):
+        title = "Metallica-Master Of Puppets (Lyrics)"
+        entry = {"id": VIDEO, "title": title, "channel": "MotherRussiaMr"}
+        for mode in ("auto", "credits", "original"):
+            with self.subTest(mode=mode):
+                player = await self.provider(metadata_mode=mode, prefetch_count=0)
+                self.extract.return_value = {"entries": [entry]}
+                result = await player.search("Metallica", [MediaType.TRACK])
+                self.extract.return_value = {**entry, "formats": [OPUS]}
+                expected = ("Master Of Puppets", "Metallica") if mode == "auto" else (
+                    title, entry["channel"]
+                )
+                for track in (result.tracks[0], await player.get_track(VIDEO)):
+                    self.assertEqual((track.name, track.artists[0].name), expected)
+
+    async def test_default_preserves_channel_until_artist_credits_arrive(self):
+        player = await self.provider(prefetch_count=0)
+        title = "Die Spitz - Full Performance (Live on KEXP)"
+        entry = {"id": VIDEO, "title": title, "channel": "KEXP and Die Spitz"}
+        self.extract.return_value = {"entries": [entry]}
+        result = await player.search("Die Spitz", [MediaType.TRACK])
+        track = result.tracks[0]
+        self.assertEqual(track.name, title)
+        self.assertEqual([a.name for a in track.artists], [entry["channel"]])
+        self.extract.return_value = {**entry, "formats": [OPUS], "artists": ["Die Spitz"]}
+        await player.get_stream_details(VIDEO, MediaType.TRACK)
+        track = await player.get_track(VIDEO)
+        self.assertEqual(track.name, title)
+        self.assertEqual([a.name for a in track.artists], ["Die Spitz"])
+
+    async def test_credits_mode_keeps_date_and_channel_in_search(self):
+        player = await self.provider(metadata_mode="credits", prefetch_count=0)
+        title = "30 Sep 26 - Le Trianon / Paris - Josephine Olivia / Amenra"
+        entry = {"id": "UsrPn70FWgQ", "title": title, "channel": "Nagache"}
+        self.extract.return_value = {"entries": [entry]}
+        result = await player.search("Amenra Paris", [MediaType.TRACK])
+        track = result.tracks[0]
+        self.assertEqual((track.name, track.artists[0].name), (title, "Nagache"))
+        self.extract.assert_called_once_with("ytsearch5:Amenra Paris", download=False)
+
+    async def test_credits_mode_enriches_cached_search_results(self):
+        player = await self.provider(metadata_mode="credits", prefetch_count=0)
+        entry = {"id": "DbCvuSGfR3Y", "title": "Back Around", "channel": "half•alive"}
+        self.extract.return_value = {"entries": [entry]}
+        results = await player.search("back around", [MediaType.TRACK])
+        self.assertEqual(results.tracks[0].artists[0].name, "half•alive")
+        self.extract.return_value = {
+            **entry, "formats": [OPUS], "artists": ["half·alive"], "track": "Back Around",
+            "album": "Conditions Of A Punk",
+        }
+        await player.get_stream_details(entry["id"], MediaType.TRACK)
+        for track in (await player.get_track(entry["id"]), player._tracks_from_entries([entry])[0]):
+            self.assertEqual((track.name, track.artists[0].name), ("Back Around", "half·alive"))
+            self.assertEqual(track.album.name, "Conditions Of A Punk")
+        self.assertEqual(self.extract.call_count, 2)
+
+    async def test_credits_mode_falls_back_per_field_without_parsing(self):
+        title = "[4K] Artist - Song (Official Video)"
+        entry = {"id": VIDEO, "title": title, "channel": "Label - Topic", "formats": [OPUS]}
+        for fields, expected_title, expected_artists in [
+            ({"track": "Song"}, "Song", ["Label - Topic"]),
+            ({"artist": "Artist"}, title, ["Artist"]),
+            ({"track": "Song", "artists": ["Artist", "Guest"]}, "Song", ["Artist", "Guest"]),
+            ({"track": " ", "artists": []}, title, ["Label - Topic"]),
+        ]:
+            with self.subTest(fields=fields):
+                player = await self.provider(metadata_mode="credits")
+                self.extract.return_value = {**entry, **fields}
+                track = await player.get_track(VIDEO)
+                self.assertEqual(track.name, expected_title)
+                self.assertEqual([a.name for a in track.artists], expected_artists)
+
+    async def test_original_title_survives_full_extraction_and_cache(self):
+        player = await self.provider(metadata_mode="original", prefetch_count=0)
+        entry = {"id": VIDEO, "title": "[4K] Artist - Song | Interview", "channel": "LabelVEVO"}
+        self.extract.return_value = {"entries": [entry]}
+        await player.search("Artist", [MediaType.TRACK])
+        self.extract.return_value = {
+            **entry, "formats": [OPUS], "track": "Song", "artists": ["Artist"],
+            "description": "Original description", "album": "Record", "channel_id": "UC-label",
+        }
+        await player.get_stream_details(VIDEO, MediaType.TRACK)
+        result = await player.search("https://youtu.be/" + VIDEO, [MediaType.TRACK])
+        for track in (result.tracks[0], player._tracks_from_entries([entry])[0]):
+            self.assertEqual(track.name, entry["title"])
+            self.assertEqual(track.artists[0].name, entry["channel"])
+            self.assertEqual(track.artists[0].item_id, "UC-label")
+            self.assertEqual(track.metadata.description, "Original description")
+            self.assertEqual(track.album.name, "Record")
+        self.assertEqual(self.extract.call_count, 2)
+
+    async def test_partial_metadata_does_not_hide_other_results(self):
+        for mode in ("auto", "credits", "original"):
+            player = await self.provider(metadata_mode=mode, prefetch_count=0)
+            self.extract.return_value = {"entries": [
+                {"id": VIDEO, "title": "  ", "channel": None, "duration": "unknown"},
+                {"id": "abcdefghijk", "title": "(I Can't Get No) Satisfaction | Part 2",
+                 "uploader": "Radio"},
+            ]}
+            result = await player.search("Satisfaction", [MediaType.TRACK])
+            self.assertEqual([t.name for t in result.tracks],
+                             [VIDEO, "(I Can't Get No) Satisfaction | Part 2"])
+            self.assertEqual([t.artists[0].name for t in result.tracks], ["YouTube", "Radio"])
+
+    async def test_open_details_before_playback(self):
+        player = await self.provider(prefetch_count=0)
+        entry = {"id": VIDEO, "title": "Band - Concert", "channel": "Festival"}
+        self.extract.return_value = {"entries": [entry]}
+        await player.search("concert", [MediaType.TRACK])
+        self.extract.assert_called_once()
+        self.extract.return_value = {
+            **entry, "formats": [OPUS], "channel_id": "UCfestival", "artists": ["Band"],
+            "track": "Concert", "album": "Live", "duration": 120, "language": "en",
+            "track_number": "2", "disc_number": 3, "upload_date": "20260306",
+            "chapters": [{"title": "Intro", "start_time": 0, "end_time": 20},
+                         {"title": "Song", "start_time": 20, "end_time": 120}],
+        }
+        track = await player.get_track(VIDEO)
+        self.assertEqual((track.name, track.artists[0].name, track.album.name),
+                         ("Concert", "Band", "Live"))
+        self.assertEqual((track.track_number, track.disc_number), (2, 3))
+        self.assertEqual({link.url for link in track.metadata.links}, {
+            "https://www.youtube.com/watch?v=" + VIDEO, "https://www.youtube.com/channel/UCfestival",
+        })
+        self.assertEqual(track.to_dict()["metadata"]["chapters"][1]["start"], 20)
+        self.assertEqual(list(track.metadata.languages), ["en"])
+        self.assertIsNone(track.metadata.release_date)
+        mapping = next(iter(track.provider_mappings))
+        self.assertEqual(json.loads(mapping.details)["upload_date"], "2026-03-06")
+        player._tracks_from_entries([entry])
+        self.assertEqual((await player.get_track(VIDEO)).name, "Concert")
+        await player.get_stream_details(VIDEO, MediaType.TRACK)
+        self.assertEqual(self.extract.call_count, 2)
+
+    async def test_partial_details_retry_and_sparse_full_result(self):
+        self.player._tracks_from_entries([{"id": VIDEO, "title": "Original"}])
+        self.extract.side_effect = yt_dlp.utils.DownloadError("temporary failure")
+        self.assertEqual((await self.player.get_track(VIDEO)).name, "Original")
+        self.extract.side_effect = None
+        self.extract.return_value = {"formats": [OPUS], "upload_date": "20260230",
+                                     "track_number": -1, "disc_number": "bad", "language": []}
+        for _ in range(2):
+            track = await self.player.get_track(VIDEO)
+            self.assertEqual(track.name, "Original")
+            self.assertEqual((track.track_number, track.disc_number), (0, 1))
+            self.assertIsNone(next(iter(track.provider_mappings)).details)
+            self.assertIsNone(track.metadata.languages)
+        self.assertEqual(self.extract.call_count, 2)
+
+    def test_invalid_chapters(self):
+        self.assertIsNone(parsers.parse_chapters("invalid", 60))
+        chapters = parsers.parse_chapters([
+            None, {"start_time": 1}, {"title": "Bad", "start_time": float("nan")},
+            {"title": "Intro", "start_time": 0, "end_time": 10},
+            {"title": "Overlap", "start_time": 5},
+            {"title": "Song", "start_time": 10, "end_time": 70},
+            {"title": "Outside", "start_time": 60},
+        ], 60)
+        self.assertEqual([(c.position, c.name, c.end) for c in chapters],
+                         [(1, "Intro", 10), (2, "Song", None)])
+
+    async def test_resolve_track_album_without_extra_requests(self):
+        self.extract.return_value = {
+            "formats": [OPUS], "title": "Track", "artist": "Guest",
+            "album_artist": "AC/DC", "album": "Live: Été / 100%", "release_year": 2025,
+        }
+        track = await self.player.get_track(VIDEO)
+        album_id = track.album.item_id
+        album = await self.player.get_album(album_id)
+        self.assertEqual(album.name, track.album.name)
+        self.assertEqual(album.artists[0].name, "AC/DC")
+        self.assertEqual(album.year, 2025)
+        self.assertFalse(album.is_playable)
+        self.assertFalse(album.available)
+        self.assertTrue(track.available)
+        self.assertEqual(await self.player.get_album_tracks(album_id), [])
+        track.album = album
+        self.assertEqual(track.to_dict()["album"]["year"], 2025)
+        fresh = await self.provider()
+        restored = await fresh.get_album(album_id)
+        self.assertEqual(restored.name, album.name)
+        self.assertIsNone(restored.year)
+        with self.assertRaises(provider_module.MediaNotFoundError):
+            await fresh.get_album("invalid")
+        self.extract.assert_called_once()
+
+    async def test_music_metadata_after_flat_search(self):
+        player = await self.provider(prefetch_count=0)
+        entry = {"id": "DbCvuSGfR3Y", "title": "Back Around", "channel": "half•alive"}
+        self.extract.return_value = {"entries": [entry]}
+        result = await player.search("back around", [MediaType.TRACK])
+        self.assertIsNone(result.tracks[0].album)
+        self.extract.assert_called_once()
+        self.extract.return_value = {
+            **entry, "formats": [OPUS], "artists": ["half·alive"], "track": "Back Around",
+            "album": "Conditions Of A Punk", "release_year": 2021, "release_date": "20221202",
+            "upload_date": "20221201", "description": "Provided to YouTube by the label",
+        }
+        await player.get_stream_details(entry["id"], MediaType.TRACK)
+        for track in (await player.get_track(entry["id"]), player._tracks_from_entries([entry])[0]):
+            self.assertEqual(track.artists[0].name, "half·alive")
+            self.assertEqual(track.album.name, "Conditions Of A Punk")
+            self.assertFalse(track.album.is_playable)
+            self.assertTrue(track.available)
+            self.assertEqual(track.album.year, 2022)
+            self.assertEqual(track.metadata.release_date.isoformat(), "2022-12-02T00:00:00")
+            self.assertEqual(track.metadata.description, self.extract.return_value["description"])
+            self.assertEqual(track.to_dict()["album"]["year"], 2022)
+        self.assertEqual(self.extract.call_count, 2)
+
+    async def test_structured_music_fields_override_title(self):
+        self.extract.return_value = {
+            "formats": [OPUS], "title": "Label - Video title", "channel": "Label",
+            "artists": ["AC/DC", "Guest", "Guest"], "artist": "Wrong",
+            "track": "A song", "album": "A record", "release_year": 1995,
+            "genres": ["Rock"], "categories": ["Music"],
+        }
+        track = await self.player.get_track(VIDEO)
+        self.assertEqual(track.name, "A song")
+        self.assertEqual([a.name for a in track.artists], ["AC/DC", "Guest"])
+        self.assertEqual(track.metadata.genres, {"Rock"})
+        self.assertEqual(track.album.year, 1995)
+        self.assertIsNone(track.metadata.release_date)
+
+    async def test_upload_and_channel_are_not_release_and_artist(self):
+        self.extract.return_value = {
+            "formats": [OPUS], "channel": "TYRANT FEST", "channel_id": "festival",
+            "title": "ALCEST - Live at Tyrant Fest 2025", "upload_date": "20260306",
+            "categories": ["People & Blogs"], "artists": None,
+        }
+        player = await self.provider(metadata_mode="auto")
+        track = await player.get_track(VIDEO)
+        self.assertEqual(track.name, "Live at Tyrant Fest 2025")
+        self.assertEqual(track.artists[0].name, "ALCEST")
+        self.assertNotEqual(track.artists[0].item_id, "festival")
+        self.assertIsNone(track.metadata.release_date)
+        self.assertIsNone(track.metadata.genres)
+        self.assertIsNone(track.album)
 
     async def test_defaults_and_format_fallbacks(self):
         self.assertEqual(self.player._prefetch_count, 3)
@@ -337,6 +598,42 @@ class ParserTests(unittest.TestCase):
             ("Artist", "Song"),
         )
 
+    def test_compact_artist_separator(self):
+        for title, channel, expected in [
+            ("Artist-Song", "Label", (None, "Artist-Song")),
+            ("Metallica-One (Lyrics)", "Label", ("Metallica", "One")),
+            ("Metallica-One [Official Audio]", "Label", ("Metallica", "One")),
+            ("Metallica-One (HD)", "Label", (None, "Metallica-One (HD)")),
+            ("Metallica-Master Of Puppets", "Label", ("Metallica", "Master Of Puppets")),
+            ("AC/DC-Thunderstruck", "ac/dc", ("AC/DC", "Thunderstruck")),
+            ("AC/DC-Thunderstruck", "Label", (None, "AC/DC-Thunderstruck")),
+            ("Alcest–Améthyste (Official Video)", "Label", ("Alcest", "Améthyste")),
+            ("artist-song (Lyrics)", "Label", ("artist", "song")),
+            ("blink-182", "Label", (None, "blink-182")),
+            ("blink-182-All The Small Things", "blink-182", ("blink-182", "All The Small Things")),
+            ("Jay-Z - Song", "Label", ("Jay-Z", "Song")),
+            ("Jay-Z", "Jay-Z", (None, "Jay-Z")),
+            ("Artist - Half-Life", "Label", ("Artist", "Half-Life")),
+            ("Post-rock", "Label", (None, "Post-rock")),
+            ("2026-09-30 Concert", "Label", (None, "2026-09-30 Concert")),
+        ]:
+            with self.subTest(title=title):
+                self.assertEqual(parsers.split_artist_title(title, channel), expected)
+
+    def test_compound_names_on_unrelated_channels(self):
+        for title in ("Jay-Z", "blink-182", "Wu-Tang Clan", "Post-Rock", "2026-09-30"):
+            with self.subTest(title=title):
+                self.assertEqual(parsers.split_artist_title(title, "Label"), (None, title))
+
+    def test_dates_are_not_artists(self):
+        for date in ("30 Sep 26", "2026-09-30", "30/09/2026", "September 30, 2026",
+                     "30 sept. 2026", "30 de septiembre de 2026"):
+            for suffix in (" - Le Trianon / Paris - Josephine Olivia / Amenra", " Live at Paris"):
+                title = date + suffix
+                with self.subTest(title=title):
+                    self.assertEqual(parsers.split_artist_title(title, "Nagache"), (None, title))
+        self.assertEqual(parsers.split_artist_title("1975 - Song", "Label"), ("1975", "Song"))
+
     def test_select_largest_measured_thumbnail(self):
         base = f"https://i.ytimg.com/vi/{VIDEO}/"
         info = {
@@ -362,3 +659,30 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsers.select_thumbnail(info).url, primary)
         del info["thumbnail"]
         self.assertIsNone(parsers.select_thumbnail(info))
+
+    def test_live_titles_and_official_uploads(self):
+        for title, channel, artist, song in [
+            ("I Live in a City", "Artist", None, "I Live in a City"),
+            ("AC/DC - Thunderstruck (Official Video)", "AC/DC", "AC/DC", "Thunderstruck"),
+            ("ALCEST - Améthyste (OFFICIAL LIVE VIDEO)", "Nuclear Blast Records",
+             "ALCEST", "Améthyste (Live)"),
+            ("ALCEST - Améthyste (OFFICIAL ART TRACK)", "Nuclear Blast Records",
+             "ALCEST", "Améthyste"),
+            ("Amenra, live at Hellfest Open Air 2026 – ARTE Concert", "ARTE Concert",
+             "Amenra", "Live at Hellfest Open Air 2026"),
+            ("Amenra Full Live at Paribu Art Istanbul June15,2026", "Kimia",
+             "Amenra", "Full Live at Paribu Art Istanbul June15,2026"),
+            ("AMENRA Live at Rock Werchter 2023", "CHURCHOFRA C-O-R",
+             "AMENRA", "Live at Rock Werchter 2023"),
+            ("Amenra Live at AB - Ancienne Belgique (Explicit)", "AB - Ancienne Belgique",
+             "Amenra", "Live at AB - Ancienne Belgique (Explicit)"),
+            ("AC/DC - Thunderstruck (Live At River Plate, December 2009)", "AC/DC",
+             "AC/DC", "Thunderstruck (Live At River Plate, December 2009)"),
+        ]:
+            with self.subTest(title=title):
+                self.assertEqual(parsers.split_artist_title(title, channel), (artist, song))
+
+    def test_invalid_date_and_empty_lists(self):
+        self.assertEqual(parsers.release_info({"release_date": "20250230"}), (None, None))
+        self.assertEqual(parsers.text_values([None, " "], "Earth, Wind & Fire"),
+                         ["Earth, Wind & Fire"])
