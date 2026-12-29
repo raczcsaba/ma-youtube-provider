@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from music_assistant_models.enums import ContentType
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, MediaItemChapter
 
 # MA replaces "/" with " " in the query before calling providers, so accept both
 _VIDEO_ID_RE = re.compile(
@@ -146,15 +147,53 @@ def text_values(plural: Any, singular: Any) -> list[str]:
     return []
 
 
-def release_info(meta: dict[str, Any]) -> tuple[datetime | None, int | None]:
-    """A full release date takes precedence over a recording copyright year."""
-    date = str(meta.get("release_date") or "")
+def parse_chapters(raw: Any, duration: Any) -> list[MediaItemChapter] | None:
+    """Keep ordered, named YouTube chapters without guessing timestamps."""
+    if not isinstance(raw, list):
+        return None
+
+    def seconds(value: Any) -> float | None:
+        if type(value) in (float, int) and 0 <= value < math.inf:
+            return float(value)
+        return None
+
+    limit = seconds(duration)
+    chapters: list[MediaItemChapter] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("title")
+        start = seconds(item.get("start_time"))
+        end = seconds(item.get("end_time"))
+        if not isinstance(name, str) or not name.strip() or start is None:
+            continue
+        if limit and start >= limit:
+            continue
+        if chapters and (start <= chapters[-1].start or start < (chapters[-1].end or 0)):
+            continue
+        if end is not None and (end <= start or (limit and end > limit)):
+            end = None
+        chapters.append(MediaItemChapter(
+            position=len(chapters) + 1, name=name.strip(), start=start, end=end,
+        ))
+    return chapters or None
+
+
+def parse_date(value: Any) -> datetime | None:
+    """Read an eight-digit yt-dlp date without filling in missing parts."""
+    date = str(value or "")
     if re.fullmatch(r"[0-9]{8}", date):
         try:
-            released = datetime.strptime(date, "%Y%m%d")
-            return released, released.year
+            return datetime.strptime(date, "%Y%m%d")
         except ValueError:
             pass
+    return None
+
+
+def release_info(meta: dict[str, Any]) -> tuple[datetime | None, int | None]:
+    """A full release date takes precedence over a recording copyright year."""
+    if released := parse_date(meta.get("release_date")):
+        return released, released.year
     year = str(meta.get("release_year") or "")
     return None, int(year) if re.fullmatch(r"[1-9][0-9]{3}", year) else None
 

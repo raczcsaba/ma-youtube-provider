@@ -134,7 +134,7 @@ upgrading, select **Music metadata with inference** and save.
   missing field falls back independently to the unmodified video title or channel.
   For example, a title beginning with `30 Sep 26 -` stays intact when no song title
   is supplied. Quick searches may initially show the video title and channel.
-  Later views can display credits once preloading or playback supplies them.
+  Later views can display credits once track details, preloading or playback supply them.
 - **Keep original YouTube titles** (*Conservar títulos originales de YouTube*)
   uses the video title verbatim and displays
   the channel as the artist, even after preloading. This is useful for interviews,
@@ -149,10 +149,24 @@ recognizes concert titles such as `Artist Live at Venue` and keeps live versions
 from studio recordings. A channel can belong to a festival or label, so it serves as
 the artist only when the title and structured credits provide no better match.
 
-When a direct link, preloading or playback triggers full extraction, the provider
-caches the track title, credited artists, description, genres and album when available.
-Later views can use these details without extra per-result requests. An album name
-is informational and does not provide an album track list.
+### Track details
+
+Text searches still use lightweight results and the configured prefetch count.
+When Music Assistant requests an individual track, the provider fetches full
+details if it only has a search result. It shares the extraction with concurrent
+preloading or playback and caches the result even if the video has no music
+credits. If audio resolution fails temporarily, the search details remain
+available and the next request can retry.
+
+Full details can include song and artist credits, album, description, genres,
+disc and track numbers, language and named chapters with timestamps. The provider
+supplies links to the video and, when its ID is available, the publishing channel.
+The YouTube upload date is stored as ISO `upload_date` in the source mapping's
+`details` JSON. Music Assistant clients decide which fields to display. Chapters
+do not create separate tracks. When Music Assistant opens a track, the provider
+resolves its album credit locally using the album name, artist and cached year.
+These credits have no YouTube playlist ID, so the album remains informational
+with no playback or track list.
 
 The release date takes priority over the copyright year for the album year.
 If only the year is known, it is shown on the album without inventing a track date.

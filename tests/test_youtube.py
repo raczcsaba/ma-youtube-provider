@@ -1,6 +1,7 @@
 """Offline provider tests with MA models and yt-dlp, without running a server."""
 
 import asyncio
+import json
 import logging
 import time
 import unittest
@@ -196,6 +197,88 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([t.name for t in result.tracks],
                              [VIDEO, "(I Can't Get No) Satisfaction | Part 2"])
             self.assertEqual([t.artists[0].name for t in result.tracks], ["YouTube", "Radio"])
+
+    async def test_open_details_before_playback(self):
+        player = await self.provider(prefetch_count=0)
+        entry = {"id": VIDEO, "title": "Band - Concert", "channel": "Festival"}
+        self.extract.return_value = {"entries": [entry]}
+        await player.search("concert", [MediaType.TRACK])
+        self.extract.assert_called_once()
+        self.extract.return_value = {
+            **entry, "formats": [OPUS], "channel_id": "UCfestival", "artists": ["Band"],
+            "track": "Concert", "album": "Live", "duration": 120, "language": "en",
+            "track_number": "2", "disc_number": 3, "upload_date": "20260306",
+            "chapters": [{"title": "Intro", "start_time": 0, "end_time": 20},
+                         {"title": "Song", "start_time": 20, "end_time": 120}],
+        }
+        track = await player.get_track(VIDEO)
+        self.assertEqual((track.name, track.artists[0].name, track.album.name),
+                         ("Concert", "Band", "Live"))
+        self.assertEqual((track.track_number, track.disc_number), (2, 3))
+        self.assertEqual({link.url for link in track.metadata.links}, {
+            "https://www.youtube.com/watch?v=" + VIDEO, "https://www.youtube.com/channel/UCfestival",
+        })
+        self.assertEqual(track.to_dict()["metadata"]["chapters"][1]["start"], 20)
+        self.assertEqual(list(track.metadata.languages), ["en"])
+        self.assertIsNone(track.metadata.release_date)
+        mapping = next(iter(track.provider_mappings))
+        self.assertEqual(json.loads(mapping.details)["upload_date"], "2026-03-06")
+        player._tracks_from_entries([entry])
+        self.assertEqual((await player.get_track(VIDEO)).name, "Concert")
+        await player.get_stream_details(VIDEO, MediaType.TRACK)
+        self.assertEqual(self.extract.call_count, 2)
+
+    async def test_partial_details_retry_and_sparse_full_result(self):
+        self.player._tracks_from_entries([{"id": VIDEO, "title": "Original"}])
+        self.extract.side_effect = yt_dlp.utils.DownloadError("temporary failure")
+        self.assertEqual((await self.player.get_track(VIDEO)).name, "Original")
+        self.extract.side_effect = None
+        self.extract.return_value = {"formats": [OPUS], "upload_date": "20260230",
+                                     "track_number": -1, "disc_number": "bad", "language": []}
+        for _ in range(2):
+            track = await self.player.get_track(VIDEO)
+            self.assertEqual(track.name, "Original")
+            self.assertEqual((track.track_number, track.disc_number), (0, 1))
+            self.assertIsNone(next(iter(track.provider_mappings)).details)
+            self.assertIsNone(track.metadata.languages)
+        self.assertEqual(self.extract.call_count, 2)
+
+    def test_invalid_chapters(self):
+        self.assertIsNone(parsers.parse_chapters("invalid", 60))
+        chapters = parsers.parse_chapters([
+            None, {"start_time": 1}, {"title": "Bad", "start_time": float("nan")},
+            {"title": "Intro", "start_time": 0, "end_time": 10},
+            {"title": "Overlap", "start_time": 5},
+            {"title": "Song", "start_time": 10, "end_time": 70},
+            {"title": "Outside", "start_time": 60},
+        ], 60)
+        self.assertEqual([(c.position, c.name, c.end) for c in chapters],
+                         [(1, "Intro", 10), (2, "Song", None)])
+
+    async def test_resolve_track_album_without_extra_requests(self):
+        self.extract.return_value = {
+            "formats": [OPUS], "title": "Track", "artist": "Guest",
+            "album_artist": "AC/DC", "album": "Live: Été / 100%", "release_year": 2025,
+        }
+        track = await self.player.get_track(VIDEO)
+        album_id = track.album.item_id
+        album = await self.player.get_album(album_id)
+        self.assertEqual(album.name, track.album.name)
+        self.assertEqual(album.artists[0].name, "AC/DC")
+        self.assertEqual(album.year, 2025)
+        self.assertFalse(album.is_playable)
+        self.assertFalse(album.available)
+        self.assertTrue(track.available)
+        self.assertEqual(await self.player.get_album_tracks(album_id), [])
+        track.album = album
+        self.assertEqual(track.to_dict()["album"]["year"], 2025)
+        fresh = await self.provider()
+        restored = await fresh.get_album(album_id)
+        self.assertEqual(restored.name, album.name)
+        self.assertIsNone(restored.year)
+        with self.assertRaises(provider_module.MediaNotFoundError):
+            await fresh.get_album("invalid")
+        self.extract.assert_called_once()
 
     async def test_music_metadata_after_flat_search(self):
         player = await self.provider(prefetch_count=0)
