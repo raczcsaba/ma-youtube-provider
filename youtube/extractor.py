@@ -86,6 +86,8 @@ class YouTubeExtractor:
         opts.pop("noplaylist")
         with self._yt_dlp.YoutubeDL(opts) as ydl:
             origin = "search" if src.startswith("ytsearch") else "channel"
+            if "&list=RD" in src:
+                origin = "mix"
             try:
                 with self.timed("yt-dlp.flat", "-", origin=origin):
                     info = ydl.extract_info(src, download=False) or {}

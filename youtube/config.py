@@ -14,6 +14,7 @@ PREFETCH_COUNT = 3  # resolve stream urls for this many top search results
 CONF_METADATA_MODE = "metadata_mode"
 DEFAULT_METADATA_MODE = "credits"
 CONF_FORMAT = "audio_preference"
+CONF_RECOMMENDATIONS = "youtube_recommendations"
 CONF_PREFETCH = "prefetch_count"
 CONF_DIAGNOSTICS = "youtube_diagnostics"
 CONF_TTL = "stream_cache_minutes"
@@ -37,6 +38,10 @@ def build_config_entries() -> tuple[ConfigEntry, ...]:
             default_value=DEFAULT_METADATA_MODE,
             options=[ConfigValueOption(mode) for mode in ("auto", "credits", "original")],
             requires_reload=True,
+        ),
+        ConfigEntry(
+            key=CONF_RECOMMENDATIONS, type=ConfigEntryType.BOOLEAN,
+            default_value=True, requires_reload=True,
         ),
         ConfigEntry(
             key=CONF_PREFETCH, type=ConfigEntryType.INTEGER, default_value=PREFETCH_COUNT,
