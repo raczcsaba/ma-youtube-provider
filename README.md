@@ -69,7 +69,7 @@ to see the cache, diagnostic, PO Token and cookie options.
 | Audio preference | Preferencia de audio | Automatic (bestaudio) | Prefer Opus or Prefer AAC prioritizes that codec when available. Both fall back to automatic selection. |
 | Metadata handling | Tratamiento de metadatos | Music metadata without inference | Choose how the provider presents titles and artists in search and playback. |
 | Enable YouTube recommendations | Activar recomendaciones de YouTube | On | Use YouTube Mix for similar tracks and continuous playback. |
-| Search results to preload | Resultados que se precargan | 3 | Prepare URLs for 0–5 results. Set to 0 to disable preloading. |
+| Search results to preload | Resultados que se precargan | 3 | Prepare URLs for 0–5 results. Set to 0 to disable search preloading. |
 | Maximum URL cache duration (minutes) | Duración máxima de la caché de URL (minutos) | 0 | Use YouTube’s expiration with a 10-minute safety margin, or one hour if no expiration is available. Set 1–360 to cap reuse. |
 | YouTube diagnostics (YTDIAG) | Diagnóstico de YouTube (YTDIAG) | Off | Log timings and video IDs at INFO level. |
 | Use a PO Token server | Utilizar servidor PO Token | Off | Enable only for an existing server. |
@@ -96,7 +96,18 @@ MA can still show suggestions from other providers, such as Last.fm. If a
 video has no mix or yt-dlp cannot retrieve it, the provider returns an empty
 list so MA can try another source.
 
-For each requested video, yt-dlp reads a limited set of playlist entries without
+When MA needs full details for a track, the provider can fetch its YouTube Mix
+while yt-dlp resolves the metadata and audio URL. MA can use the track as soon
+as those details are ready. If MA asks for recommendations, it reuses the mix
+or waits for the lookup already in progress.
+
+This can add a YouTube request even if MA never asks for similar tracks.
+Each provider instance starts at most one background mix at a time and skips
+preloading while another mix is loading. Searches (including pasted links),
+search preloading and stream URL requests alone never start a mix. The search
+preload count only controls search results.
+
+For each mix, yt-dlp reads a limited set of playlist entries without
 resolving their audio URLs. The provider returns up to 25 distinct videos in
 YouTube order, excluding the starting video, live streams, upcoming premieres
 and entries marked private or deleted. Availability is checked again on playback.
@@ -274,10 +285,14 @@ do not add them together. Video IDs are logged and can reveal listening history.
   A miss or stale entry needs resolution. ttl_s reports remaining reuse time.
 - `join` waits for an existing resolution instead of starting another.
 - `resolve` includes worker scheduling, yt-dlp setup, extraction and format selection.
-- `yt-dlp.full` times the actual extract_info call for playback, metadata
-  or prefetch. `yt-dlp.flat` is a search, channel or mix lookup.
-- `similar` reports the seed video ID, cache hit or miss, elapsed time and
-  result count. Look for `origin=mix` on the corresponding flat extraction.
+- `yt-dlp.full` times the actual extract_info call for playback, metadata,
+  pasted links or search preloading. `yt-dlp.flat` is a search, channel or mix lookup.
+- `mix` measures a YouTube Mix lookup for a seed video. Check whether
+  `origin=prefetch` overlaps `resolve` for the same video ID. An explicit
+  request that starts a new lookup uses `origin=similar`.
+- `similar` measures how long MA waits for recommendations and reports the
+  result count. A `cache=hit` reuses a completed mix, `cache=join` waits for
+  an ongoing lookup and `cache=miss` starts a new one.
 - The provider cannot see the seek position or distinguish resume from seek.
   MA may reuse stream details without calling the provider. These timers do
   not measure audio transfers, FFmpeg or player buffering.

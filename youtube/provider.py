@@ -147,7 +147,7 @@ class YouTubeVideoProvider(MusicProvider):
             return result
         if video_id := extract_video_id(query):
             try:
-                result.tracks = [await self.get_track(video_id)]
+                result.tracks = [await self._get_track(video_id, origin="search")]
             except (MediaNotFoundError, UnplayableMediaError) as err:
                 self.logger.warning("Could not load %s: %s", video_id, type(err).__name__)
             return result
@@ -163,10 +163,13 @@ class YouTubeVideoProvider(MusicProvider):
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Get track details by video id."""
+        return await self._get_track(prov_track_id, origin="metadata")
+
+    async def _get_track(self, prov_track_id: str, *, origin: str) -> Track:
         meta = self._meta.get(prov_track_id)
         if not meta or not meta.get("_full"):
             try:
-                _, _, meta = await self._resolve(prov_track_id)
+                _, _, meta = await self._resolve(prov_track_id, origin=origin)
             except UnplayableMediaError:
                 if not meta:
                     raise
@@ -180,23 +183,52 @@ class YouTubeVideoProvider(MusicProvider):
             return []
         if limit <= 0 or not _VIDEO_ID.fullmatch(prov_track_id):
             return []
-        expires, ids = self._mixes.get(prov_track_id, (0, []))
-        hit = expires > time.monotonic() and all(key in self._meta for key in ids)
-        with self._extractor.timed("similar", prov_track_id, cache="hit" if hit else "miss") as event:
-            if not hit:
-                task = self._mix_requests.get(prov_track_id)
-                if task is None:
-                    task = asyncio.create_task(self._load_mix(prov_track_id))
-                    self._mix_requests[prov_track_id] = task
+        ids = self._cached_mix(prov_track_id)
+        task = self._mix_requests.get(prov_track_id)
+        state = "hit" if ids else "join" if task else "miss"
+        with self._extractor.timed("similar", prov_track_id, cache=state) as event:
+            if not ids:
+                task = task or self._start_mix(prov_track_id, origin="similar")
                 ids = await asyncio.shield(task)
             # Build fresh objects so later full metadata and stream details take precedence.
             tracks = [self._track_from_meta(self._meta[key]) for key in ids[:limit] if key in self._meta]
             event["count"] = len(tracks)
             return tracks
 
-    async def _load_mix(self, seed: str) -> list[str]:
+    def _cached_mix(self, seed: str) -> list[str]:
+        """Mixes reference metadata that may have been evicted independently."""
+        expires, ids = self._mixes.get(seed, (0, []))
+        if expires > time.monotonic() and all(key in self._meta for key in ids):
+            return ids
+        return []
+
+    def _prefetch_mix(self, seed: str) -> None:
+        """Skip speculative work while any mix is in flight. Never queue a backlog."""
+        if (
+            not self._mix_requests
+            and self.config.get_value(config.CONF_RECOMMENDATIONS, True)
+            and _VIDEO_ID.fullmatch(seed)
+            and not self._cached_mix(seed)
+        ):
+            self._start_mix(seed, origin="prefetch")
+
+    def _start_mix(self, seed: str, *, origin: str) -> asyncio.Task[list[str]]:
+        """Let MA join an ongoing lookup even if the original caller goes away."""
+
+        def finished(task: asyncio.Task[list[str]]) -> None:
+            self._mix_requests.pop(seed, None)
+            # A speculative lookup may finish without anyone waiting for it.
+            if not task.cancelled() and (err := task.exception()):
+                self.logger.debug("Mix for %s failed: %s", seed, type(err).__name__)
+
+        task = asyncio.create_task(self._load_mix(seed, origin=origin))
+        self._mix_requests[seed] = task
+        task.add_done_callback(finished)
+        return task
+
+    async def _load_mix(self, seed: str, *, origin: str) -> list[str]:
         """Fetch one bounded, flat playlist without resolving individual audio URLs."""
-        try:
+        with self._extractor.timed("mix", seed, origin=origin) as event:
             url = f"https://www.youtube.com/watch?v={seed}&list=RD{seed}"
             entries = await asyncio.to_thread(self._extractor.flat_extract, url, MIX_FETCH_SIZE)
             seen = {seed}
@@ -222,9 +254,8 @@ class YouTubeVideoProvider(MusicProvider):
                     break
             if ids:
                 _remember(self._mixes, seed, (time.monotonic() + MIX_TTL, ids), MAX_MIXES)
+            event["count"] = len(ids)
             return ids
-        finally:
-            self._mix_requests.pop(seed, None)
 
     async def get_album(self, prov_album_id: str) -> Album:
         """Resolve the informational album mapping MA follows on track detail requests."""
@@ -329,21 +360,28 @@ class YouTubeVideoProvider(MusicProvider):
             )
 
     async def _resolve(
-        self, video_id: str, *, origin: str = "metadata"
+        self, video_id: str, *, origin: str
     ) -> tuple[dict, float, dict]:
         """A cancelled search must not cancel a concurrent playback request."""
-        if task := self._inflight.get(video_id):
+        task = self._inflight.get(video_id)
+        joined = task is not None
+        if task is None:
+            def finished(task: asyncio.Task) -> None:
+                self._inflight.pop(video_id, None)
+                if not task.cancelled():
+                    task.exception()  # observe failures even if every waiter cancelled
+
+            task = asyncio.create_task(self._do_resolve(video_id, origin))
+            self._inflight[video_id] = task
+            task.add_done_callback(finished)
+
+        # MA requests track details before similar tracks. Give audio first access
+        # to the worker pool, including when we join an existing search prefetch.
+        if origin == "metadata":
+            self._prefetch_mix(video_id)
+        if joined:
             with self._extractor.timed("join", video_id, origin=origin):
                 return await asyncio.shield(task)
-
-        def finished(task: asyncio.Task) -> None:
-            self._inflight.pop(video_id, None)
-            if not task.cancelled():
-                task.exception()  # observe failures even if every waiter cancelled
-
-        task = asyncio.create_task(self._do_resolve(video_id, origin))
-        self._inflight[video_id] = task
-        task.add_done_callback(finished)
         return await asyncio.shield(task)
 
     async def _do_resolve(self, video_id: str, origin: str) -> tuple[dict, float, dict]:

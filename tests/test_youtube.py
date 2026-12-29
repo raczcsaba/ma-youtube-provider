@@ -151,6 +151,135 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Secret", output)
         self.assertNotIn("https://", output)
 
+    async def test_details_overlap_mix_and_playback_does_not_wait(self):
+        p = await self.provider(youtube_diagnostics=True)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        mixes = []
+
+        async def extract(fn, *args):
+            if fn == p._extractor.flat_extract:
+                mixes.append(args[0])
+                started.set()
+                await release.wait()
+                return [{"id": "abcdefghijk", "title": "Secret"}]
+            # Neither worker can finish unless both have started.
+            await started.wait()
+            return fn(*args)
+
+        async with asyncio.timeout(2):
+            with patch.object(asyncio, "to_thread", extract), self.assertLogs(p.logger, "INFO") as logs:
+                track = await p.get_track(VIDEO)
+                stream = await p.get_stream_details(VIDEO, MediaType.TRACK)
+                self.assertEqual(track.item_id, VIDEO)
+                self.assertEqual(stream.path, OPUS["url"])
+                self.assertFalse(p._mix_requests[VIDEO].done())
+                waiter = asyncio.create_task(p.get_similar_tracks(VIDEO))
+                await asyncio.sleep(0)
+                waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+                release.set()
+                tracks = await p.get_similar_tracks(VIDEO)
+                self.assertEqual([t.item_id for t in tracks], ["abcdefghijk"])
+                await p.get_similar_tracks(VIDEO)
+        self.assertEqual(mixes, [f"https://www.youtube.com/watch?v={VIDEO}&list=RD{VIDEO}"])
+        self.assertFalse(p._mix_requests)
+        self.extract.assert_called_once()
+        output = " ".join(logs.output)
+        self.assertIn(f"op=mix video={VIDEO} start origin=prefetch", output)
+        self.assertIn("cache=join", output)
+        self.assertIn("cache=hit", output)
+        self.assertNotIn("Secret", output)
+        self.assertNotIn("https://", output)
+
+    async def test_mix_prefetch_skips_busy_provider_without_blocking_demand(self):
+        p = self.player
+        other = "abcdefghijk"
+        release = asyncio.Event()
+        mixes = []
+
+        async def extract(fn, *args):
+            if fn == p._extractor.flat_extract:
+                mixes.append(args[0])
+                if VIDEO in args[0]:
+                    await release.wait()
+                return [{"id": "12345678901", "title": "Song"}]
+            return fn(*args)
+
+        async with asyncio.timeout(2):
+            with patch.object(asyncio, "to_thread", extract):
+                await asyncio.gather(p.get_track(VIDEO), p.get_track(VIDEO), p.get_track(other))
+                self.assertEqual(len(mixes), 1)
+                self.assertEqual(len(await p.get_similar_tracks(other)), 1)
+                release.set()
+                await p.get_similar_tracks(VIDEO)
+                self.assertEqual(len(mixes), 2)
+                self.assertFalse(p._mix_requests)
+        self.assertEqual(self.extract.call_count, 2)
+
+    async def test_mix_prefetch_skips_cached_mix_and_disabled_recommendations(self):
+        p = self.player
+        self.extract.return_value = {"entries": [{"id": "abcdefghijk", "title": "Song"}]}
+        await p.get_similar_tracks(VIDEO)
+        self.extract.return_value = {"formats": [OPUS]}
+        off = await self.provider(youtube_recommendations=False)
+        await p.get_track(VIDEO)
+        await off.get_track(VIDEO)
+        self.assertEqual(self.extract.call_count, 3)
+        self.assertFalse(off._mix_requests)
+
+    async def test_search_prefetch_and_cached_details_skip_mix(self):
+        p = await self.provider(prefetch_count=1)
+        self.extract.side_effect = [{"entries": [{"id": VIDEO}]}, {"formats": [OPUS]}]
+        tasks = []
+        p.mass.create_task.side_effect = lambda coro: tasks.append(asyncio.create_task(coro))
+        with patch.object(provider_module, "PREFETCH_DELAY", 0):
+            await p.search("song", [MediaType.TRACK])
+            await asyncio.gather(*tasks)
+        await p.get_track(VIDEO)
+        self.assertEqual(self.extract.call_count, 2)
+        self.assertFalse(p._mix_requests)
+
+    async def test_details_join_search_prefetch_and_start_one_mix(self):
+        p = self.player
+        resolving = asyncio.Event()
+        mixed = asyncio.Event()
+
+        async def extract(fn, *args):
+            if fn == p._extractor.flat_extract:
+                mixed.set()
+                return [{"id": "abcdefghijk", "title": "Song"}]
+            resolving.set()
+            await mixed.wait()
+            return fn(*args)
+
+        async with asyncio.timeout(2):
+            with patch.object(asyncio, "to_thread", extract):
+                preload = asyncio.create_task(p._resolve(VIDEO, origin="prefetch"))
+                await resolving.wait()
+                self.assertFalse(mixed.is_set())
+                await p.get_track(VIDEO)
+                await preload
+                self.assertEqual(len(await p.get_similar_tracks(VIDEO)), 1)
+        self.extract.assert_called_once()
+
+    async def test_failed_background_mix_allows_retry(self):
+        p = self.player
+        self.extract.side_effect = [
+            {"formats": [OPUS]}, RuntimeError("sensitive detail"),
+            {"entries": [{"id": "abcdefghijk", "title": "Song"}]},
+        ]
+        with self.assertLogs(p.logger, "DEBUG") as logs:
+            await p.get_track(VIDEO)
+            await asyncio.sleep(0)
+        self.assertIn("RuntimeError", str(logs.output))
+        self.assertNotIn("sensitive detail", str(logs.output))
+        self.assertFalse(p._mix_requests)
+        self.assertEqual((await p.get_stream_details(VIDEO, MediaType.TRACK)).path, OPUS["url"])
+        self.assertEqual(len(await p.get_similar_tracks(VIDEO)), 1)
+        self.assertEqual(self.extract.call_count, 3)
+
     async def test_search_thumbnail_upgrades_without_extra_extraction(self):
         player = await self.provider(prefetch_count=0)
         base = f"https://i.ytimg.com/vi/{VIDEO}/"
@@ -334,17 +463,21 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         player._tracks_from_entries([entry])
         self.assertEqual((await player.get_track(VIDEO)).name, "Concert")
         await player.get_stream_details(VIDEO, MediaType.TRACK)
-        self.assertEqual(self.extract.call_count, 2)
+        self.assertEqual(self.extract.call_count, 3)
+        self.extract.assert_any_call(
+            f"https://www.youtube.com/watch?v={VIDEO}&list=RD{VIDEO}", download=False
+        )
 
     async def test_partial_details_retry_and_sparse_full_result(self):
-        self.player._tracks_from_entries([{"id": VIDEO, "title": "Original"}])
+        player = await self.provider(youtube_recommendations=False)
+        player._tracks_from_entries([{"id": VIDEO, "title": "Original"}])
         self.extract.side_effect = yt_dlp.utils.DownloadError("temporary failure")
-        self.assertEqual((await self.player.get_track(VIDEO)).name, "Original")
+        self.assertEqual((await player.get_track(VIDEO)).name, "Original")
         self.extract.side_effect = None
         self.extract.return_value = {"formats": [OPUS], "upload_date": "20260230",
                                      "track_number": -1, "disc_number": "bad", "language": []}
         for _ in range(2):
-            track = await self.player.get_track(VIDEO)
+            track = await player.get_track(VIDEO)
             self.assertEqual(track.name, "Original")
             self.assertEqual((track.track_number, track.disc_number), (0, 1))
             self.assertIsNone(next(iter(track.provider_mappings)).details)
@@ -369,6 +502,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             "album_artist": "AC/DC", "album": "Live: Été / 100%", "release_year": 2025,
         }
         track = await self.player.get_track(VIDEO)
+        self.assertEqual(self.extract.call_count, 2)  # Track and background mix
         album_id = track.album.item_id
         album = await self.player.get_album(album_id)
         self.assertEqual(album.name, track.album.name)
@@ -386,7 +520,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(restored.year)
         with self.assertRaises(provider_module.MediaNotFoundError):
             await fresh.get_album("invalid")
-        self.extract.assert_called_once()
+        self.assertEqual(self.extract.call_count, 2)
 
     async def test_music_metadata_after_flat_search(self):
         player = await self.provider(prefetch_count=0)
@@ -531,7 +665,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             await gate.wait()
             return fn(*args)
         with patch.object(asyncio, "to_thread", delayed):
-            search = asyncio.create_task(p.get_track(VIDEO))
+            search = asyncio.create_task(p.search("https://youtu.be/" + VIDEO, [MediaType.TRACK]))
             await asyncio.sleep(0)
             play = asyncio.create_task(p.get_stream_details(VIDEO, MediaType.TRACK))
             await asyncio.sleep(0)

@@ -23,11 +23,11 @@
     },
     "youtube_recommendations": {
       "label": "Activar recomendaciones de YouTube",
-      "description": "Usa las mezclas de YouTube para sugerir canciones similares y ofrecer reproducción continua. Music Assistant controla la reproducción automática. Desactiva esta opción para dejar las recomendaciones en manos de otros proveedores."
+      "description": "Usa las mezclas de YouTube para sugerir canciones similares y ofrecer reproducción continua. El proveedor puede precargar una mezcla mientras obtiene los datos de la canción. Music Assistant controla la reproducción automática. Desactiva esta opción para dejar las recomendaciones en manos de otros proveedores."
     },
     "prefetch_count": {
       "label": "Resultados que se precargan",
-      "description": "Prepara las URL de los primeros resultados para iniciar antes la reproducción. Usa 0 para desactivar la precarga."
+      "description": "Prepara las URL de los primeros resultados para iniciar antes la reproducción. Usa 0 para desactivar la precarga de resultados."
     },
     "stream_cache_minutes": {
       "label": "Duración máxima de la caché de URL (minutos)",
