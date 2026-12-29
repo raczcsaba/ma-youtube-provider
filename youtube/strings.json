@@ -12,6 +12,15 @@
         "aac": "Prefer AAC"
       }
     },
+    "metadata_mode": {
+      "label": "Metadata handling",
+      "description": "Both music modes use available credits. With inference, the provider interprets the video title to identify missing song or artist names. Without inference, each missing field falls back to the video title or channel. Original always shows the YouTube title and channel.",
+      "options": {
+        "auto": "Music metadata with inference",
+        "credits": "Music metadata without inference",
+        "original": "Keep original YouTube titles"
+      }
+    },
     "prefetch_count": {
       "label": "Search results to preload",
       "description": "Prepare stream URLs for the first few results to start playback sooner. Set to 0 to turn off preloading."

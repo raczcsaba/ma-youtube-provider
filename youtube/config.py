@@ -11,6 +11,8 @@ CONF_COOKIE = "cookie"
 DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"
 PREFETCH_COUNT = 3  # resolve stream urls for this many top search results
 
+CONF_METADATA_MODE = "metadata_mode"
+DEFAULT_METADATA_MODE = "credits"
 CONF_FORMAT = "audio_preference"
 CONF_PREFETCH = "prefetch_count"
 CONF_DIAGNOSTICS = "youtube_diagnostics"
@@ -28,6 +30,12 @@ def build_config_entries() -> tuple[ConfigEntry, ...]:
         ConfigEntry(
             key=CONF_FORMAT, type=ConfigEntryType.STRING, default_value="auto",
             options=[ConfigValueOption(value) for value in SELECTORS],
+            requires_reload=True,
+        ),
+        ConfigEntry(
+            key=CONF_METADATA_MODE, type=ConfigEntryType.STRING,
+            default_value=DEFAULT_METADATA_MODE,
+            options=[ConfigValueOption(mode) for mode in ("auto", "credits", "original")],
             requires_reload=True,
         ),
         ConfigEntry(

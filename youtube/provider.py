@@ -8,7 +8,7 @@ import logging
 import os
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ImageType, MediaType, StreamType
@@ -38,8 +38,10 @@ from .parsers import (
     audio_format_from_stream,
     clean_channel,
     extract_video_id,
+    release_info,
     select_thumbnail,
     split_artist_title,
+    text_values,
 )
 
 PO_TOKEN_PLUGIN = "bgutil-ytdlp-pot-provider"
@@ -79,6 +81,9 @@ class YouTubeVideoProvider(MusicProvider):
             yt_dlp = await asyncio.to_thread(importlib.import_module, "yt_dlp")
         except ImportError as err:
             raise SetupFailedError("Package yt_dlp failed to install") from err
+        self._metadata_mode = self.config.get_value(
+            config.CONF_METADATA_MODE, config.DEFAULT_METADATA_MODE
+        )
         self._prefetch_count = int(self.config.get_value(config.CONF_PREFETCH, config.PREFETCH_COUNT))
         self._max_age = int(self.config.get_value(config.CONF_TTL, 0)) * 60
         cookie = self.config.get_value(config.CONF_COOKIE)
@@ -93,7 +98,7 @@ class YouTubeVideoProvider(MusicProvider):
                 and os.getenv("MA_YOUTUBE_DIAGNOSTICS") != "0"
             ),
         )
-        # video_id -> metadata dict (title, channel, channel_id, duration, thumbnail)
+        # Store only display metadata, never the full yt-dlp response.
         self._meta: dict[str, dict[str, Any]] = {}
         # video_id -> (format dict, expires_at)
         self._streams: dict[str, tuple[dict[str, Any], float]] = {}
@@ -161,10 +166,12 @@ class YouTubeVideoProvider(MusicProvider):
                 1,
                 True,
             )
-            name = clean_channel(info.get("channel") or info.get("title") or prov_artist_id)
+            name = info.get("channel") or info.get("title") or prov_artist_id
+            if self._metadata_mode == "auto":
+                name = clean_channel(name)
             _remember(self._artist_names, prov_artist_id, name, MAX_METADATA)
         url = (
-            f"https://www.youtube.com/results?search_query={name}"
+            "https://www.youtube.com/results?" + urlencode({"search_query": name})
             if prov_artist_id.startswith("name:")
             else f"https://www.youtube.com/channel/{prov_artist_id}"
         )
@@ -246,15 +253,7 @@ class YouTubeVideoProvider(MusicProvider):
         if self._max_age:
             expires_at = min(expires_at, now + self._max_age)
         _remember(self._streams, video_id, (fmt, expires_at), MAX_STREAMS)
-        meta = {
-            "id": video_id,
-            "title": info.get("title") or video_id,
-            "channel": info.get("channel") or info.get("uploader") or "YouTube",
-            "channel_id": info.get("channel_id"),
-            "duration": info.get("duration"),
-            "thumbnail": select_thumbnail(info, self._meta.get(video_id, {}).get("thumbnail")),
-        }
-        _remember(self._meta, video_id, meta, MAX_METADATA)
+        meta = self._cache_metadata(video_id, info, full=True)
         return fmt, expires_at, meta
 
     def _schedule_prefetch(self, video_ids: list[str], gen: int) -> None:
@@ -291,29 +290,43 @@ class YouTubeVideoProvider(MusicProvider):
                 continue  # channel / playlist result
             if entry.get("live_status") in ("is_upcoming", "is_live"):
                 continue
-            meta = self._meta.get(video_id) or {
-                "id": video_id,
-                "title": entry.get("title") or video_id,
-                "channel": entry.get("channel") or entry.get("uploader") or "YouTube",
-                "channel_id": entry.get("channel_id"),
-                "duration": entry.get("duration"),
-            }
-            meta["thumbnail"] = select_thumbnail(entry, meta.get("thumbnail"))
-            _remember(self._meta, video_id, meta, MAX_METADATA)
+            meta = self._cache_metadata(video_id, entry, full=False)
             tracks.append(self._track_from_meta(meta))
         return tracks
 
+    def _cache_metadata(self, video_id: str, info: dict[str, Any], *, full: bool) -> dict[str, Any]:
+        """Merge search and playback data without downgrading resolved metadata."""
+        meta = self._meta.get(video_id, {"id": video_id})
+        for key in (
+            "title", "channel", "uploader", "channel_id", "duration", "artists", "artist",
+            "track", "album", "album_artist", "release_date", "release_year",
+            "description", "genres", "genre",
+        ):
+            value = info.get(key)
+            if key not in ("artists", "genres", "duration", "release_year"):
+                if not isinstance(value, str) or not value.strip():
+                    continue
+            if value is not None and value != "" and (full or key not in meta):
+                meta[key] = value
+        meta["thumbnail"] = select_thumbnail(info, meta.get("thumbnail"))
+        _remember(self._meta, video_id, meta, MAX_METADATA)
+        return meta
+
     def _track_from_meta(self, meta: dict[str, Any]) -> Track:
         video_id = meta["id"]
-        channel = clean_channel(meta["channel"])
-        parsed_artist, title = split_artist_title(meta["title"], channel)
-        if parsed_artist and parsed_artist.lower() != channel.lower():
-            artist_id = "name:" + parsed_artist.replace("/", " ")
-            artist_name = parsed_artist
+        channel = meta.get("channel") or meta.get("uploader") or "YouTube"
+        title = meta.get("title") or meta.get("track") or video_id
+        credits = text_values(meta.get("artists"), meta.get("artist"))
+        if self._metadata_mode == "original":
+            names = [channel]
+        elif self._metadata_mode == "credits":
+            title = meta.get("track") or title
+            names = credits or [channel]
         else:
-            artist_id = meta.get("channel_id") or "name:" + channel.replace("/", " ")
-            artist_name = channel
-        _remember(self._artist_names, artist_id, artist_name, MAX_METADATA)
+            channel = clean_channel(channel)
+            parsed_artist, parsed_title = split_artist_title(title, channel)
+            title = meta.get("track") or parsed_title
+            names = credits or [parsed_artist or channel]
         cached = self._streams.get(video_id)
         audio_format = (
             audio_format_from_stream(cached[0])
@@ -337,18 +350,41 @@ class YouTubeVideoProvider(MusicProvider):
             disc_number=1,
             track_number=0,
         )
-        track.artists = UniqueList(
-            [
+        for name in names:
+            # A label, festival or uploader is not necessarily the performer.
+            artist_id = "name:" + name.replace("/", " ")
+            if name.casefold() == channel.casefold() and meta.get("channel_id"):
+                artist_id = meta["channel_id"]
+            _remember(self._artist_names, artist_id, name, MAX_METADATA)
+            track.artists.append(
                 ItemMapping(
                     media_type=MediaType.ARTIST,
                     item_id=artist_id,
                     provider=self.instance_id,
-                    name=artist_name,
+                    name=name,
                 )
-            ]
-        )
+            )
+        track.metadata.description = meta.get("description")
+        track.metadata.genres = set(text_values(meta.get("genres"), meta.get("genre"))) or None
+        track.metadata.release_date, year = release_info(meta)
+        if album := meta.get("album"):
+            # YouTube supplies a name, but no browsable album ID.
+            artist = meta.get("album_artist") or (credits or names)[0]
+            album_id = f"{quote(artist, safe='')}:{quote(album, safe='')}"
+            track.album = ItemMapping(
+                media_type=MediaType.ALBUM,
+                item_id=album_id,
+                provider=self.instance_id,
+                name=album,
+                year=year,
+                available=False,
+                is_playable=False,
+            )
         if (duration := meta.get("duration")) is not None:
-            track.duration = int(duration)
+            try:
+                track.duration = max(0, int(duration))
+            except (TypeError, ValueError, OverflowError):
+                pass  # An unknown duration should not discard the entire search page.
         thumbnail = meta.get("thumbnail")
         track.metadata.images = UniqueList(
             [

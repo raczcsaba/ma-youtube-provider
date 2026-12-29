@@ -12,6 +12,15 @@
         "aac": "Preferir AAC"
       }
     },
+    "metadata_mode": {
+      "label": "Tratamiento de metadatos",
+      "description": "Ambos modos musicales usan los datos disponibles. Si faltan, el modo con inferencias interpreta el título para identificar la canción y el artista. El modo sin inferencias conserva el título o el canal para cada dato que falte. El modo original siempre muestra el título y el canal de YouTube.",
+      "options": {
+        "auto": "Metadatos musicales con inferencias",
+        "credits": "Metadatos musicales sin inferencias",
+        "original": "Conservar títulos originales de YouTube"
+      }
+    },
     "prefetch_count": {
       "label": "Resultados que se precargan",
       "description": "Prepara las URL de los primeros resultados para iniciar antes la reproducción. Usa 0 para desactivar la precarga."

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -14,14 +15,22 @@ _VIDEO_ID_RE = re.compile(
     r"(?:youtube\.com[/\s]+(?:watch\?(?:\S*&)?v=|shorts[/\s]+|live[/\s]+|embed[/\s]+|v[/\s]+)"
     r"|youtu\.be[/\s]+)([A-Za-z0-9_-]{11})"
 )
+# Only remove standalone video labels. Parentheses can be part of a song title.
 _JUNK_RE = re.compile(
-    r"\s*[\(\[【]\s*(?:official\s*)?(?:hd\s*|hq\s*|4k\s*)?(?:music\s*)?"
-    r"(?:video|audio|lyrics?(?:\s*video)?|videoclip|video\s*clip|clip|hd|hq|4k|"
-    r"full\s*hd|visuali[sz]er|audio\s*only|official)[^\)\]】]*[\)\]】]",
+    r"\s*[\(\[【]\s*(?:official\s+)?(?:hd\s+|hq\s+|4k\s+)?"
+    r"(?:(?:music\s+)?video|audio(?:\s+only)?|art\s+track|lyrics?(?:\s*video)?|"
+    r"video\s*clip|clip|hd|hq|4k|full\s*hd|visuali[sz]er|official)\s*[\)\]】]",
     re.IGNORECASE,
 )
-# leading tags like "|[FULL VERSION]|", "【MV】", "[4K]" before the real title
-_LEADING_TAG_RE = re.compile(r"^(?:\s*[|│]?\s*[\[【\(][^\]】\)]{0,30}[\]】\)]\s*[|│]?\s*)+")
+_LEADING_TAG_RE = re.compile(
+    r"^(?:\s*[|│]?\s*[\[【\(]\s*(?:mv|full version)\s*[\]】\)]\s*[|│]?\s*)+",
+    re.IGNORECASE,
+)
+_LIVE_LABEL_RE = re.compile(r"\(official live video\)", re.IGNORECASE)
+_CONCERT_RE = re.compile(
+    r"^(?P<artist>[^|,()]+?),?\s+(?P<title>(?:full\s+)?live\s+(?:at|from)\s+.+)$",
+    re.IGNORECASE,
+)
 MAX_ARTIST_LEN = 40
 _CHANNEL_SUFFIX_RE = re.compile(r"(?:\s*-\s*Topic|VEVO|\s+Official)$", re.IGNORECASE)
 
@@ -94,8 +103,24 @@ def split_artist_title(raw_title: str, channel: str) -> tuple[str | None, str]:
 
     Returns artist None when the title has no artist part (use the channel).
     """
-    title = _JUNK_RE.sub("", raw_title).strip() or raw_title
+    title = _LIVE_LABEL_RE.sub("(Live)", raw_title)
     title = _LEADING_TAG_RE.sub("", title).strip() or title
+    title = _JUNK_RE.sub("", title).strip() or raw_title
+    # Match the concert before splitting venue names such as AB - Ancienne Belgique.
+    if match := _CONCERT_RE.fullmatch(title):
+        artist = match["artist"].strip()
+        if (
+            artist and len(artist) <= MAX_ARTIST_LEN
+            and not artist.endswith(("-", "–", "—"))
+            and not re.search(r"\s[-–—]\s", artist)
+        ):
+            concert = match["title"]
+            for sep in (" – ", " — ", " - "):
+                prefix, found, suffix = concert.rpartition(sep)
+                if found and prefix and suffix.casefold() == channel.casefold():
+                    concert = prefix
+                    break
+            return artist, concert[0].upper() + concert[1:]
     for sep in (" - ", " – ", " — ", " | "):
         if sep in title:
             artist, name = title.split(sep, 1)
@@ -105,10 +130,33 @@ def split_artist_title(raw_title: str, channel: str) -> tuple[str | None, str]:
                     # not a real artist name -> keep full title, use the channel
                     return None, title
                 return artist, name
-            if sep == " | " and artist:
-                # 'Title | Channel stuff' -> keep the first part as title
+            if sep == " | " and artist and name.casefold() == channel.casefold():
+                # Keep both parts unless the suffix repeats the channel.
                 return None, artist
     return None, title
+
+
+def text_values(plural: Any, singular: Any) -> list[str]:
+    """Prefer a structured list and preserve names containing commas or slashes."""
+    for value in (plural, singular):
+        items = value if isinstance(value, (list, tuple)) else [value]
+        names = [item.strip() for item in items if isinstance(item, str) and item.strip()]
+        if names:
+            return list(dict.fromkeys(names))
+    return []
+
+
+def release_info(meta: dict[str, Any]) -> tuple[datetime | None, int | None]:
+    """A full release date takes precedence over a recording copyright year."""
+    date = str(meta.get("release_date") or "")
+    if re.fullmatch(r"[0-9]{8}", date):
+        try:
+            released = datetime.strptime(date, "%Y%m%d")
+            return released, released.year
+        except ValueError:
+            pass
+    year = str(meta.get("release_year") or "")
+    return None, int(year) if re.fullmatch(r"[1-9][0-9]{3}", year) else None
 
 
 def audio_format_from_stream(fmt: dict[str, Any]) -> AudioFormat:
