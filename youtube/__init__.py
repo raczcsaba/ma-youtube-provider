@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ProviderFeature
 
+from .config import CONF_RECOMMENDATIONS
 from .provider import YouTubeVideoProvider
 
 if TYPE_CHECKING:
@@ -41,4 +42,7 @@ async def setup(
     """Register translations and create the provider instance."""
     # Bind-mounted providers miss the translation build step for bundled providers.
     await mass.translations.load_provider_strings(manifest.domain, str(Path(__file__).parent))
-    return YouTubeVideoProvider(mass, manifest, config, SUPPORTED_FEATURES)
+    features = SUPPORTED_FEATURES.copy()
+    if config.get_value(CONF_RECOMMENDATIONS, True):
+        features.add(ProviderFeature.SIMILAR_TRACKS)
+    return YouTubeVideoProvider(mass, manifest, config, features)

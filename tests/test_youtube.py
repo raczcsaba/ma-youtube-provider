@@ -58,6 +58,99 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         await p.handle_async_init()
         return p
 
+    async def test_mix_capability_is_per_instance_and_defaults_on(self):
+        off = await self.provider(youtube_recommendations=False)
+        feature = yt.ProviderFeature.SIMILAR_TRACKS
+        with patch.object(yt, "YouTubeVideoProvider") as factory:
+            for player, enabled in ((self.player, True), (off, False), (self.player, True)):
+                await yt.setup(AsyncMock(), Mock(domain="youtube"), player.config)
+                features = factory.call_args.args[-1]
+                self.assertEqual(feature in features, enabled)
+                self.assertTrue(yt.SUPPORTED_FEATURES <= features)
+        self.assertNotIn(feature, yt.SUPPORTED_FEATURES)
+        self.assertEqual(await off.get_similar_tracks(VIDEO), [])
+        self.extract.assert_not_called()
+
+    async def test_mix_filters_and_preserves_order(self):
+        first = {"id": "abcdefghijk", "title": "Artist - Song", "channel": "Label"}
+        second = {"id": "9876543210a", "title": "Another", "live_status": "was_live"}
+        self.extract.return_value = {"entries": [
+            None, {}, {"id": VIDEO, "title": "Seed"}, {"id": "invalid", "title": "Short"},
+            {"id": "12345678901", "title": "Live", "live_status": "is_live"},
+            {"id": "12345678902", "title": "Premiere", "live_status": "is_upcoming"},
+            {"id": "12345678903", "title": "Playlist", "ie_key": "YoutubeTab"},
+            {"id": "12345678904", "title": "[Deleted video]"},
+            {"id": "12345678905", "title": "Private", "availability": "private"},
+            first, {**first, "title": "Duplicate"}, second,
+        ]}
+        p = await self.provider(metadata_mode="auto")
+        self.assertEqual(await p.get_similar_tracks("invalid"), [])
+        self.assertEqual(await p.get_similar_tracks(VIDEO, 0), [])
+        self.extract.assert_not_called()
+        tracks = await p.get_similar_tracks(VIDEO, limit=1)
+        self.assertEqual([(t.name, t.artists[0].name) for t in tracks], [("Song", "Artist")])
+        tracks = await p.get_similar_tracks(VIDEO)
+        self.assertEqual([t.item_id for t in tracks], [first["id"], second["id"]])
+        self.extract.assert_called_once_with(
+            f"https://www.youtube.com/watch?v={VIDEO}&list=RD{VIDEO}", download=False
+        )
+        self.assertFalse(p._streams)
+        p.mass.create_task.assert_not_called()
+
+    async def test_mix_cache_reuses_updated_metadata_and_expires(self):
+        p = self.player
+        entry = {"id": "abcdefghijk", "title": "Video title", "channel": "Label"}
+        self.extract.return_value = {"entries": [entry]}
+        first = (await p.get_similar_tracks(VIDEO))[0]
+        self.assertEqual(first.name, "Video title")
+        p._cache_metadata(entry["id"], {"track": "Song", "artist": "Artist"}, full=True)
+        updated = (await p.get_similar_tracks(VIDEO))[0]
+        self.assertEqual((updated.name, updated.artists[0].name), ("Song", "Artist"))
+        self.extract.assert_called_once()
+        p._meta.clear()
+        await p.get_similar_tracks(VIDEO)
+        self.assertEqual(self.extract.call_count, 2)
+        p._mixes[VIDEO] = (0, [entry["id"]])
+        await p.get_similar_tracks(VIDEO)
+        self.assertEqual(self.extract.call_count, 3)
+
+    async def test_mix_failure_allows_fallback_and_retry(self):
+        self.extract.side_effect = [
+            yt_dlp.utils.DownloadError("temporary failure"), {"entries": []},
+            {"entries": [{"id": "abcdefghijk", "title": "Song"}]},
+        ]
+        with self.assertLogs(self.player.logger, "WARNING"):
+            self.assertEqual(await self.player.get_similar_tracks(VIDEO), [])
+        self.assertEqual(await self.player.get_similar_tracks(VIDEO), [])
+        self.assertEqual(len(await self.player.get_similar_tracks(VIDEO)), 1)
+        self.assertFalse(self.player._mix_requests)
+
+    async def test_mix_shares_concurrent_requests_and_bounds_cache(self):
+        p = self.player
+        self.extract.return_value = {"entries": [
+            {"id": f"{n:011d}", "title": f"Song {n}"} for n in range(40)
+        ]}
+        short, full = await asyncio.gather(
+            p.get_similar_tracks(VIDEO, 2), p.get_similar_tracks(VIDEO, 100)
+        )
+        self.assertEqual((len(short), len(full)), (2, 25))
+        self.extract.assert_called_once()
+        with patch.object(provider_module, "MAX_MIXES", 1):
+            await p.get_similar_tracks("abcdefghijk")
+        self.assertNotIn(VIDEO, p._mixes)
+
+    async def test_mix_diagnostics(self):
+        p = await self.provider(youtube_diagnostics=True)
+        self.extract.return_value = {"entries": [{"id": "abcdefghijk", "title": "Secret"}]}
+        with self.assertLogs(p.logger, "INFO") as logs:
+            await p.get_similar_tracks(VIDEO)
+            await p.get_similar_tracks(VIDEO)
+        output = " ".join(logs.output)
+        for value in ("op=similar", "origin=mix", "cache=hit", "count=1"):
+            self.assertIn(value, output)
+        self.assertNotIn("Secret", output)
+        self.assertNotIn("https://", output)
+
     async def test_search_thumbnail_upgrades_without_extra_extraction(self):
         player = await self.provider(prefetch_count=0)
         base = f"https://i.ytimg.com/vi/{VIDEO}/"

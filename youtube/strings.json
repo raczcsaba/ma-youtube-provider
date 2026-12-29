@@ -21,6 +21,10 @@
         "original": "Keep original YouTube titles"
       }
     },
+    "youtube_recommendations": {
+      "label": "Enable YouTube recommendations",
+      "description": "Use YouTube Mix for similar tracks and continuous playback. Music Assistant controls autoplay. Turn this off to leave recommendations to other providers."
+    },
     "prefetch_count": {
       "label": "Search results to preload",
       "description": "Prepare stream URLs for the first few results to start playback sooner. Set to 0 to turn off preloading."

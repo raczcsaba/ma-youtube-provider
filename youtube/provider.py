@@ -7,6 +7,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
@@ -52,6 +53,11 @@ from .parsers import (
 PO_TOKEN_PLUGIN = "bgutil-ytdlp-pot-provider"
 MAX_STREAMS = 128
 MAX_METADATA = 1024
+MAX_MIXES = 32
+MIX_TTL = 15 * 60
+MIX_SIZE = 25  # MA 2.11 requests up to 25 similar tracks per seed.
+MIX_FETCH_SIZE = MIX_SIZE + 6  # Allow for the seed, duplicates and unavailable items.
+_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 PREFETCH_CONCURRENCY = 2
 PREFETCH_DELAY = 1.0
 STREAM_MIN_REMAINING = 600  # re-resolve if a cached url expires within 10 min
@@ -108,6 +114,8 @@ class YouTubeVideoProvider(MusicProvider):
         # video_id -> (format dict, expires_at)
         self._streams: dict[str, tuple[dict[str, Any], float]] = {}
         self._inflight: dict[str, asyncio.Task[tuple[dict, float, dict]]] = {}
+        self._mixes: dict[str, tuple[float, list[str]]] = {}
+        self._mix_requests: dict[str, asyncio.Task[list[str]]] = {}
         self._album_years: dict[str, int] = {}
         self._artist_names: dict[str, str] = {}
         self._prefetch_sem = asyncio.Semaphore(PREFETCH_CONCURRENCY)
@@ -165,6 +173,58 @@ class YouTubeVideoProvider(MusicProvider):
                 # Keep the search result usable and retry on the next detail request.
                 self.logger.debug("Using partial metadata for %s", prov_track_id)
         return self._track_from_meta(meta)
+
+    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
+        """Return a YouTube Mix in source order. MA owns queue management."""
+        if not self.config.get_value(config.CONF_RECOMMENDATIONS, True):
+            return []
+        if limit <= 0 or not _VIDEO_ID.fullmatch(prov_track_id):
+            return []
+        expires, ids = self._mixes.get(prov_track_id, (0, []))
+        hit = expires > time.monotonic() and all(key in self._meta for key in ids)
+        with self._extractor.timed("similar", prov_track_id, cache="hit" if hit else "miss") as event:
+            if not hit:
+                task = self._mix_requests.get(prov_track_id)
+                if task is None:
+                    task = asyncio.create_task(self._load_mix(prov_track_id))
+                    self._mix_requests[prov_track_id] = task
+                ids = await asyncio.shield(task)
+            # Build fresh objects so later full metadata and stream details take precedence.
+            tracks = [self._track_from_meta(self._meta[key]) for key in ids[:limit] if key in self._meta]
+            event["count"] = len(tracks)
+            return tracks
+
+    async def _load_mix(self, seed: str) -> list[str]:
+        """Fetch one bounded, flat playlist without resolving individual audio URLs."""
+        try:
+            url = f"https://www.youtube.com/watch?v={seed}&list=RD{seed}"
+            entries = await asyncio.to_thread(self._extractor.flat_extract, url, MIX_FETCH_SIZE)
+            seen = {seed}
+            ids = []
+            for entry in entries[:MIX_FETCH_SIZE]:
+                if not isinstance(entry, dict) or entry.get("ie_key") not in (None, "Youtube"):
+                    continue
+                key = entry.get("id")
+                if not isinstance(key, str) or not _VIDEO_ID.fullmatch(key) or key in seen:
+                    continue
+                if entry.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+                    continue
+                if entry.get("is_live") or entry.get("availability") == "private":
+                    continue
+                if not isinstance(entry.get("title"), str) or not entry["title"].strip():
+                    continue
+                if entry["title"] in ("[Private video]", "[Deleted video]"):
+                    continue
+                self._cache_metadata(key, entry, full=False)
+                seen.add(key)
+                ids.append(key)
+                if len(ids) == MIX_SIZE:
+                    break
+            if ids:
+                _remember(self._mixes, seed, (time.monotonic() + MIX_TTL, ids), MAX_MIXES)
+            return ids
+        finally:
+            self._mix_requests.pop(seed, None)
 
     async def get_album(self, prov_album_id: str) -> Album:
         """Resolve the informational album mapping MA follows on track detail requests."""

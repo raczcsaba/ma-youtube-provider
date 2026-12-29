@@ -11,6 +11,7 @@ adds configurable audio selection, URL caching, diagnostics and Spanish translat
   are missing, the provider uses yt-dlp’s primary thumbnail or falls back to `hqdefault.jpg`.
   Playback or preloading can improve the cached image for later views. Selecting an
   image adds no network requests.
+- **Similar tracks** come from YouTube Mix by default. Music Assistant controls autoplay.
 - **Preloading** prepares the stream addresses of the first three results by default.
 - **Artist view:** the channel's uploads, or a search for the artist name parsed from the video title.
 - **Optional PO Token server:** off by default. Some videos may require authentication.
@@ -67,6 +68,7 @@ to see the cache, diagnostic, PO Token and cookie options.
 |---|---|---|---|
 | Audio preference | Preferencia de audio | Automatic (bestaudio) | Prefer Opus or Prefer AAC prioritizes that codec when available. Both fall back to automatic selection. |
 | Metadata handling | Tratamiento de metadatos | Music metadata without inference | Choose how the provider presents titles and artists in search and playback. |
+| Enable YouTube recommendations | Activar recomendaciones de YouTube | On | Use YouTube Mix for similar tracks and continuous playback. |
 | Search results to preload | Resultados que se precargan | 3 | Prepare URLs for 0–5 results. Set to 0 to disable preloading. |
 | Maximum URL cache duration (minutes) | Duración máxima de la caché de URL (minutos) | 0 | Use YouTube’s expiration with a 10-minute safety margin, or one hour if no expiration is available. Set 1–360 to cap reuse. |
 | YouTube diagnostics (YTDIAG) | Diagnóstico de YouTube (YTDIAG) | Off | Log timings and video IDs at INFO level. |
@@ -78,6 +80,29 @@ Save any changes and test a new track. The provider keeps up to 128 stream URLs
 and 1,024 entries each for videos and artists in memory, evicting the oldest
 writes first. Music Assistant maintains its own cache. The provider streams
 audio on demand and leaves pause behavior to MA.
+
+### YouTube recommendations
+
+**Enable YouTube recommendations** is on by default, including upgrades with no
+saved preference. Save the setting to reload the provider. When enabled, the
+provider advertises `SIMILAR_TRACKS`. Open a YouTube track in Music Assistant
+to see similar tracks or start a continuous mix. To keep an ordinary queue
+playing after your selections end, enable Autoplay in MA and choose similar
+tracks as its source. MA decides what to enqueue and may use other sources.
+MA 2.11.3 excludes suggestions longer than 20 minutes from dynamic radio mixes.
+
+Turn this option off to withdraw the capability and stop YouTube Mix lookups.
+MA can still show suggestions from other providers, such as Last.fm. If a
+video has no mix or yt-dlp cannot retrieve it, the provider returns an empty
+list so MA can try another source.
+
+For each requested video, yt-dlp reads a limited set of playlist entries without
+resolving their audio URLs. The provider returns up to 25 distinct videos in
+YouTube order, excluding the starting video, live streams, upcoming premieres
+and entries marked private or deleted. Availability is checked again on playback.
+Concurrent requests for the same video share a lookup. The provider caches
+up to 32 nonempty mixes in memory for 15 minutes each. This cache is separate
+from the stream URL cache and MA's own caches.
 
 ### Optional PO Token server
 
@@ -250,7 +275,9 @@ do not add them together. Video IDs are logged and can reveal listening history.
 - `join` waits for an existing resolution instead of starting another.
 - `resolve` includes worker scheduling, yt-dlp setup, extraction and format selection.
 - `yt-dlp.full` times the actual extract_info call for playback, metadata
-  or prefetch. `yt-dlp.flat` is a search or channel lookup.
+  or prefetch. `yt-dlp.flat` is a search, channel or mix lookup.
+- `similar` reports the seed video ID, cache hit or miss, elapsed time and
+  result count. Look for `origin=mix` on the corresponding flat extraction.
 - The provider cannot see the seek position or distinguish resume from seek.
   MA may reuse stream details without calling the provider. These timers do
   not measure audio transfers, FFmpeg or player buffering.
