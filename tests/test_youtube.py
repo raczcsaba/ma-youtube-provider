@@ -15,6 +15,7 @@ from music_assistant_models.enums import ContentType, MediaType
 
 with patch.dict("sys.modules", {
     "music_assistant.controllers.cache": SimpleNamespace(BYPASS_CACHE=ContextVar("bypass", default=False)),
+    "music_assistant.controllers.music.listing_cache": SimpleNamespace(invalidate_listings=AsyncMock()),
     "music_assistant.helpers.util": SimpleNamespace(install_package=AsyncMock()),
     "music_assistant.models.music_provider": SimpleNamespace(MusicProvider=object),
 }):

@@ -2,6 +2,13 @@
   "manifest": {
     "description": "Reproduce el audio de vídeos de YouTube."
   },
+  "media": {
+    "folder": {
+      "playlists": {
+        "name": "Listas de reproducción"
+      }
+    }
+  },
   "config_entries": {
     "audio_preference": {
       "label": "Preferencia de audio",
@@ -27,7 +34,7 @@
     },
     "youtube_playlists": {
       "label": "Buscar listas de reproducción de YouTube",
-      "description": "Incluye listas de reproducción públicas de YouTube en los resultados de búsqueda. Desactiva esta opción para evitar la consulta adicional. Las recomendaciones de YouTube Mix se configuran por separado."
+      "description": "Incluye listas de reproducción públicas de YouTube en los resultados de búsqueda. Desactiva esta opción para evitar la consulta adicional. Las listas guardadas siguen disponibles en Explorar → YouTube → Listas de reproducción. Las recomendaciones de YouTube Mix se configuran por separado."
     },
     "prefetch_count": {
       "label": "Resultados que se precargan",

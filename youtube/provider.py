@@ -9,20 +9,23 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ImageType, LinkType, MediaType, StreamType
+from music_assistant_models.enums import EventType, ImageType, LinkType, MediaType, StreamType
 from music_assistant_models.errors import (
     MediaNotFoundError,
     SetupFailedError,
     UnplayableMediaError,
 )
+from music_assistant_models.event import MassEvent
 from music_assistant_models.media_items import (
     Album,
     Artist,
     AudioFormat,
+    BrowseFolder,
     ItemMapping,
     MediaItemImage,
     MediaItemLink,
@@ -35,6 +38,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.cache import BYPASS_CACHE
+from music_assistant.controllers.music.listing_cache import invalidate_listings
 from music_assistant.helpers.util import install_package
 from music_assistant.models.music_provider import MusicProvider
 
@@ -78,6 +82,8 @@ def _remember(cache: dict, key: str, value: Any, limit: int) -> None:
 
 class YouTubeVideoProvider(MusicProvider):
     """Music provider that searches and streams any YouTube video."""
+
+    _unsubscribe_library: Callable[[], None] | None = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """MA 2.11 reads these options before initializing the instance."""
@@ -199,6 +205,58 @@ class YouTubeVideoProvider(MusicProvider):
             # A change in the playlist search response must not hide video results.
             self.logger.warning("YouTube playlist search failed (%s)", type(err).__name__)
         return list(results.values())
+
+    # ------------------------------------------------------------- browse
+
+    async def loaded_in_mass(self) -> None:
+        """Drop listings from previous versions and watch for library changes."""
+        if self._unsubscribe_library is None:
+            self._unsubscribe_library = self.mass.subscribe(
+                self._on_library_change,
+                (EventType.MEDIA_ITEM_ADDED, EventType.MEDIA_ITEM_UPDATED, EventType.MEDIA_ITEM_DELETED),
+            )
+        await self._invalidate_browse("")
+        await self._invalidate_browse("playlists")
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """Stop listening when MA reloads or removes this instance."""
+        if self._unsubscribe_library is not None:
+            self._unsubscribe_library()
+            self._unsubscribe_library = None
+
+    async def _on_library_change(self, event: MassEvent) -> None:
+        # MA 2.11 can cache an empty folder even though it skips nonempty library listings.
+        item = event.data
+        if isinstance(item, Playlist) and any(
+            mapping.provider_instance == self.instance_id for mapping in item.provider_mappings
+        ):
+            await self._invalidate_browse("playlists")
+
+    async def _invalidate_browse(self, subpath: str) -> None:
+        # Browse listings are keyed by path, not the generated folder URI.
+        folder = ItemMapping(
+            media_type=MediaType.FOLDER, provider=self.instance_id, item_id=subpath or "root",
+            name=subpath or self.domain, uri=f"{self.instance_id}://{subpath}",
+        )
+        try:
+            await invalidate_listings(self.mass, folder)
+        except Exception as err:
+            self.logger.warning("Could not clear YouTube Browse cache (%s)", type(err).__name__)
+
+    async def browse(self, path: str) -> list[BrowseFolder | Playlist]:
+        """Show the playlists saved in MA for this instance, independent of search."""
+        root = f"{self.instance_id}://"
+        if path == root:
+            return [BrowseFolder(
+                item_id="playlists", provider=self.instance_id, path=root + "playlists",
+                name="Playlists", translation_key="playlists", is_playable=False,
+            )]
+        if path != root + "playlists":
+            return []
+        # MA pages the assembled folder. Keep library IDs and load beyond the default 500.
+        return await self.mass.music.playlists.library_items(
+            provider=self.instance_id, summary=False, limit=0
+        )
 
     # ------------------------------------------------------------- public playlists
 

@@ -7,6 +7,8 @@ adds configurable audio selection, URL caching, diagnostics and Spanish translat
 - **Native MA search:** results appear in MA's normal search, in their own "YouTube" section.
 - **Public playlists** appear in All and Playlists searches by default. Search by name,
   open a playlist and use MA's play, shuffle or queue controls.
+- **Browse → YouTube → Playlists** shows playlists you save to the Music Assistant
+  library from this provider.
 - **Video links** (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) open the video if
   the search client and server preserve its ID. MA 2.11.3 can lowercase search text,
   which can break case-sensitive YouTube IDs.
@@ -113,6 +115,26 @@ the list into pages of 100 for MA. Actual availability can change at playback.
 Listing never resolves audio URLs. Concurrent requests share the same lookup.
 The provider caches up to eight lists in memory for ten minutes. Refreshing
 the track list in MA requests a new copy.
+
+### Saved playlists in Browse
+
+1. Search for a public playlist and choose a result from **YouTube**.
+2. Open **⋮ → Add to library**.
+3. Go to **Browse → YouTube → Playlists** to open or play it. To remove it
+   from the MA library, choose **⋮ → Remove from library**.
+
+In Spanish, use **Añadir a la biblioteca** or **Eliminar de la biblioteca**
+and open **Explorar → YouTube → Listas de reproducción**.
+
+The folder reads the MA library directly and only shows playlists saved
+from this YouTube source. Playlists saved from YouTube Music Free or another
+source stay with that source. Opening the folder makes no YouTube requests.
+Turning off playlist search leaves saved playlists available. These actions
+do not modify your YouTube account.
+
+If you tested the earlier Browse preview, playlists listed only in its URL
+field are not imported. Save them through **Add to library** to keep them in
+Browse. Playlists already saved in MA appear automatically.
 
 ### YouTube recommendations
 
@@ -255,7 +277,7 @@ from a single-file release will leave the required modules missing.
 | Module | Responsibility |
 |---|---|
 | `__init__.py` | Music Assistant entry point, supported features and translation registration |
-| `provider.py` | Search, media items, stream resolution, caching and preloading |
+| `provider.py` | Search, library browsing, media items, stream resolution, caching and preloading |
 | `playlists.py` | Public playlist search filter, read-only metadata and lightweight track listings |
 | `config.py` | Settings, defaults and audio format preferences |
 | `extractor.py` | yt-dlp requests, cookie handling and diagnostic timings |

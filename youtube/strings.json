@@ -2,6 +2,13 @@
   "manifest": {
     "description": "Stream audio from YouTube videos."
   },
+  "media": {
+    "folder": {
+      "playlists": {
+        "name": "Playlists"
+      }
+    }
+  },
   "config_entries": {
     "audio_preference": {
       "label": "Audio preference",
@@ -27,7 +34,7 @@
     },
     "youtube_playlists": {
       "label": "Search YouTube playlists",
-      "description": "Include public YouTube playlists in search results. Turn this off to skip the extra search. YouTube Mix recommendations are independent."
+      "description": "Include public YouTube playlists in search results. Turn this off to skip the extra search. Saved playlists remain available in Browse → YouTube → Playlists. YouTube Mix recommendations are independent."
     },
     "prefetch_count": {
       "label": "Search results to preload",
